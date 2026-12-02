@@ -111,7 +111,7 @@ docker compose config --quiet
 docker compose build scim-apiserver
 ```
 
-For database integration tests, supply `SCIM_TEST_DATABASE_URL` for a local PostgreSQL instance and a test login with privileges to create disposable databases. Install `pg_dump` and `pg_restore` from the matching PostgreSQL major version. The backup test also uses libpq connection environment variables for TLS settings if required. CI sets `SCIM_TEST_REQUIRE_DATABASE=1` so an absent database connection string fails the suite. Local runs can omit the connection string for unit tests only.
+For database integration tests, supply `SCIM_TEST_DATABASE_URL` for a local PostgreSQL instance and a test login with privileges to create disposable databases. Install `pg_dump` and `pg_restore` from the matching PostgreSQL major version. The backup test also uses libpq connection environment variables for TLS settings if required. CI builds and tests on the Ubuntu runner and connects to a PostgreSQL 17 service over a runner-assigned port. CI sets `SCIM_TEST_REQUIRE_DATABASE=1` so an absent database connection string fails the suite. Local runs can omit the connection string for unit tests only.
 
 ```sh
 SCIM_TEST_DATABASE_URL='host=/path/to/private/socket dbname=postgres' go test -count=1 -race ./...

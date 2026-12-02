@@ -11,27 +11,20 @@ permissions:
 jobs:
   go:
     name: Go and PostgreSQL
-    runs-on: ubuntu-latest
-    container: postgres:17
+    runs-on: ubuntu-24.04
     services:
       postgres:
         image: postgres:17
         env:
           POSTGRES_PASSWORD: scim-ci-only
+        ports:
+          - 5432/tcp
         options: >-
           --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
           --health-interval 2s
           --health-timeout 2s
           --health-retries 20
-    env:
-      SCIM_TEST_DATABASE_URL: postgres://postgres:scim-ci-only@postgres:5432/postgres?sslmode=disable
-      SCIM_TEST_REQUIRE_DATABASE: "1"
-      GOFLAGS: -buildvcs=false
     steps:
-      - name: Install the race-test toolchain
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends ca-certificates gcc libc6-dev git
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
@@ -49,7 +42,19 @@ jobs:
           go mod verify
           go build ./...
           go vet ./...
+      - name: Install PostgreSQL 17 client tools
+        run: |
+          sudo install -d /etc/apt/keyrings
+          sudo curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /etc/apt/keyrings/postgresql.asc
+          echo 'deb [signed-by=/etc/apt/keyrings/postgresql.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main' \
+            | sudo tee /etc/apt/sources.list.d/scim-pgdg.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-client-17
+          echo /usr/lib/postgresql/17/bin >> "$GITHUB_PATH"
       - name: Race-enabled unit and PostgreSQL tests
+        env:
+          SCIM_TEST_DATABASE_URL: postgres://postgres:scim-ci-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
+          SCIM_TEST_REQUIRE_DATABASE: "1"
         run: go test -race -count=1 -v ./...
       - name: Dependency vulnerability scan
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
