@@ -27,7 +27,7 @@ Use `scim-apiserver` consistently for technical identifiers. The name reflects t
 | Implementation | Go; one deployable service; all routine administration via REST APIs |
 | Persistence | PostgreSQL only |
 | User provisioning | SCIM 2.0 (RFC 7643 and RFC 7644) |
-| Authentication | HTTP Basic authentication (RFC 7617), over TLS, for all HTTP endpoints |
+| Authentication | HTTP Basic authentication (RFC 7617) for all API endpoints. The production deployment boundary provides TLS. |
 | Current identity | SCIM `GET /v2/Me` |
 | Tenancy | Multi-tenant from inception; exactly one tenant per user |
 | Tenant selection | Inferred exclusively from the authenticated identity in normal SCIM requests |
@@ -65,9 +65,17 @@ Do not implement a dedicated CLI, alternative authentication schemes, a browser 
                               PostgreSQL
 ```
 
-Keep the HTTP transport, domain/services, authorization, password verification, and SQL repositories separate in the codebase, but deploy them together in one process. Do not introduce an additional service, cache, queue, or message broker.
+Deploy the components together in one process and use PostgreSQL for persistence. The server may listen on HTTP behind a reverse proxy or on HTTPS with a configured certificate and key. Clients use HTTPS at the production deployment boundary.
 
-The service is authoritative for credentials and directory identities. Consumers interact via HTTPS; they never read the database or retrieve a password hash.
+- HTTP adapters decode and validate wire requests, call directory operations, and translate results and errors into HTTP responses. SCIM owns schema paths, extensions, projection, and canonical links. The authentication middleware establishes the request principal.
+- The directory service owns lifecycle operations, business rules, operation and attribute authorization, credential preparation, transaction boundaries, and audit orchestration. Its operations use typed directory entities and can be tested without HTTP or PostgreSQL.
+- PostgreSQL repositories persist and return typed tenant-scoped directory entities. They execute parameterized filters and enforce tenant predicates. PostgreSQL constraints enforce structural integrity. Flexible User profile values remain in JSONB. Directory queries carry typed fields or profile keys, with SCIM constants and generated link comparisons resolved in the adapter.
+
+Acquire the authenticated actor's tenant lock during every directory mutation and recheck the actor's account, tenant status, and role. Platform mutations lock the system tenant before an explicitly targeted customer tenant. Last-administrator checks, database-dependent PATCH validation, writes, and successful mutation audit events share the transaction. Read requests use the authenticated principal's request scope. Password changes take effect on subsequent authentication requests.
+
+For User and Group edits, read a scoped snapshot, apply and validate each candidate outside the write transaction, and prepare the final credential if supplied. Check the snapshot again under the tenant lock. If it changed, reevaluate the edit against fresh data with bounded retries. A successful write therefore cannot overwrite a concurrent change calculated from an older snapshot. Bootstrap prepares the credential before acquiring the advisory lock and checks initialization again inside the transaction.
+
+The service is authoritative for credentials and directory identities. Consumers retrieve identity information through the API.
 
 ## 3. Standards
 
@@ -136,7 +144,7 @@ An operator is not automatically a member of any ordinary tenant. Do not silentl
 
 ## 5. Authentication and security context
 
-Every SCIM and administrative HTTP request must use HTTP Basic authentication over TLS. Authenticate discovery endpoints as well: this is a private API deployment choice, rather than exposing the authentication-scheme metadata anonymously as recommended by RFC 7643 §5.
+Every SCIM and administrative request requires HTTP Basic authentication, including discovery. Authentication uses the Authorization header and the stored account. The listener protocol and forwarding headers play no role in identity or authorization. Production deployments must protect Basic credentials with TLS at the client-facing boundary and restrict access to the backend.
 
 On every request:
 
@@ -175,13 +183,13 @@ All requests are independently authenticated; do not introduce cookies, login en
 - Prepare and verify passwords consistently; no casual case conversion or trimming of passwords.
 - Password update, disablement, deletion and tenant suspension take effect on subsequent authentication requests. Do not expose hashes, salts, or plaintext through any API, deployment output, audit log, SQL error, or diagnostic. A password is never readable through SCIM.
 - Rehash credentials on successful authentication when stored parameters are behind the configured policy, using a conditional update to avoid overwriting a concurrent password change.
-- Rate-limit attempts by account identifier and source, including unknown accounts. Use bounded storage and expiration for limiter keys; prefer progressive throttling over indefinite account lockouts. Return `429` with `Retry-After` on throttling. Bound request body and header sizes.
+- Apply authentication rate limiting at the reverse proxy, ingress, or API gateway. The server bounds concurrent Argon2id work and caps total in-flight Argon2id memory at 512 MiB. Admission capacity exhaustion can return `429` with `Retry-After`. Bound request and header sizes separately.
 
 ## 6. SCIM 2.0 API contract
 
 Base URL: `https://identity.example.com/v2` (illustrative; configurable public base URL).
 
-The service mounts SCIM endpoints directly under `/v2`, with no mandatory `/scim` prefix. RFC 7644 §§1.3 and 3.13 allow deployment-specific path prefixes and place the version segment immediately before the resource endpoint. An ingress may expose a prefixed public path (for example, `/scim/v2`) and strip the prefix when forwarding requests. Configure the externally visible SCIM base URL explicitly so Location, meta.location and `$ref` values always include any externally configured prefix; do not derive the prefix from untrusted request headers.
+The service mounts SCIM endpoints directly under `/v2`, with no mandatory `/scim` prefix. RFC 7644 §§1.3 and 3.13 allow deployment-specific path prefixes and place the version segment immediately before the resource endpoint. An ingress may expose a prefixed public path (for example, `/scim/v2`) and strip the prefix when forwarding requests. Configure the externally visible SCIM base URL independently from the listener so Location, meta.location and `$ref` include the public scheme and prefix. The service ignores forwarding headers.
 
 All tenants use that same base URL. Do not use tenant prefixes, tenant headers, tenant-specific hostnames or a tenant parameter on ordinary SCIM endpoints.
 
@@ -214,7 +222,7 @@ Implement RFC 7643 core User characteristics, including:
 
 Implement the core schema with schema-driven validation of attribute types, mutability, required fields, case comparison and return characteristics. Preserve supported optional profile attributes without inventing semantics for them. Profile values such as `roles`, `entitlements`, emails and addresses do **not** determine service authorization or sign-in aliases. An absent `active` at creation defaults to true. Account creation requires a valid password for an account intended to authenticate immediately. Do not create a passwordless authentication path; optionally accept an inactive account without a password and require setting a password before activation.
 
-The implementation may store flexible profile fields as JSONB, but identifiers, tenant association, status and credentials are authoritative typed columns. Do not store an incoming User JSON blob verbatim.
+The implementation may store flexible profile fields as JSONB, but identifiers, tenant association, status and credentials are authoritative typed columns. Do not store an incoming User JSON blob verbatim. Validate each candidate on create, replace and PATCH. The stored User profile is limited to 64 KiB as serialized JSON, with up to 100 values per writable multi-valued profile attribute. Individual profile strings and external IDs are limited to 4,096 UTF-8 bytes. Login, password, and display name policies retain their specific limits. Group membership is limited to 10,000 distinct User IDs in a candidate. Derived User group references are computed from stored membership.
 
 ### 6.3 Tenant extension
 
@@ -282,10 +290,10 @@ Derive canonical `$ref` values from local resource IDs; do not make outbound req
 - POST creates a resource, returns `201 Created` with the resource and `Location`.
 - GET returns the authorized resource or a SCIM `ListResponse` for searches and lists.
 - PUT replaces an existing resource according to RFC 7644 §3.5.1; it must not create an ID. Preserve a credential and account activation state when password or active is omitted. Treat absent ordinary optional profile fields as cleared unless the schema supplies a documented default. Apply required, immutable, read-only, write-only and attribute omission rules.
-- PATCH uses the SCIM PatchOp schema and add/remove/replace operations, including applicable value-filter paths. Do not use JSON Patch or JSON Merge Patch. Validate the complete change and commit all operations atomically, rolling back on any failure. Return the updated resource unless an authorized no-content response is specified.
+- PATCH uses the SCIM PatchOp schema and add/remove/replace operations, including applicable value-filter paths. Do not use JSON Patch or JSON Merge Patch. Validate each operation in order, including application invariants and resource size. A pathless operation can supply several attributes in one candidate. Validate every proposed password against policy and hash only the final supplied password. Commit the complete change atomically. Return the updated resource unless an authorized no-content response is specified.
 - DELETE removes a resource and returns `204 No Content`. Deleted IDs never become valid for another user. Remove membership records transactionally; preserve secret-free audit history.
 - Support RFC 7644 index-based pagination using startIndex (1-based), count, totalResults and itemsPerPage. Default count 100, maximum 200; a count of zero requests only the total. Use deterministic ordering with a UUID tie-breaker. Scope filtering and totals to the caller's authorized data.
-- Support SCIM filter grammar for the defined attribute types and supported fields, including logical operators, presence, equality, comparison, substring matching and multi-valued value paths as applicable. Parse into a bounded AST, validate schema paths, use parameterized SQL, and reject invalid/unsupported expressions with SCIM invalidFilter. Do not concatenate caller strings into SQL.
+- Support SCIM filter grammar for the defined attribute types and supported fields, including logical operators, presence, equality, comparison, substring matching and multi-valued value paths as applicable. Parse into a bounded AST, validate schema paths, translate to parameterized directory filters, and reject invalid or unsupported expressions with SCIM invalidFilter. An absent or empty multi-valued attribute provides zero elements. A value-path expression must match an actual element, including when it contains negation. A missing scalar remains unassigned and supports null and presence comparisons. Do not concatenate caller strings into SQL.
 - Support include/exclude attribute projection per SCIM return characteristics. Never expose password, even when explicitly requested.
 - Defer sort support and ETags initially; advertise them as unsupported. If introduced later, implement the complete semantics and conditional requests before advertising support.
 - Use `/ServiceProviderConfig` to advertise HTTP Basic only (`httpbasic`), changePassword, filter and patch support; bulk, sort, and etag unsupported; include schema-mandated fields such as filter.maxResults (200). Do not advertise unimplemented schemas or optional capabilities. Expose supported schema fields and Group limitations through discovery and documentation.
@@ -410,8 +418,9 @@ Do not allow a normal resource repository method to accept an optional tenant sc
 
 ## 10. Operations and deployment
 
-- Go HTTP server with explicit read-header, read, write and idle timeouts; graceful shutdown, bounded request bodies, and TLS 1.2/1.3. Prefer TLS 1.3 where negotiated. Terminate TLS in the service or a trusted private ingress; protect the internal transport and do not accept untrusted forwarding headers.
-- Use environment-based configuration for listen address, canonical public base URL, PostgreSQL connection secret, TLS settings, rate limits and password hash policy. Validate configuration at startup; fail rather than serve against an unmigrated database.
+- Use an HTTP server with explicit read-header, read, write and idle timeouts, graceful shutdown and bounded requests. An absent certificate and key configure HTTP. A complete, valid certificate pair configures TLS 1.2 and 1.3. Reject incomplete or invalid TLS configuration during startup.
+- In production, terminate TLS at the deployment boundary and apply rate limiting there. Restrict backend access to the trusted proxy or gateway. HTTP upstream traffic must stay on a protected network that keeps credentials confidential. Native TLS also supports verified HTTPS upstream connections. The single-service deployment includes no proxy dependency.
+- Configure the listen address, public SCIM base URL, PostgreSQL secret, TLS settings and password hash policy through the environment. Keep database pool and statement timeouts bounded. Fail startup on invalid configuration or an unmigrated database.
 - Use a least-privilege runtime PostgreSQL account, separate migration/bootstrap privileges. Support backup/restore and document restoration of identity UUIDs and credentials. Use secure secret injection and restrict database/network access.
 - Use structured logs, request IDs, latency/outcome metrics, and audit records for account/domain/tenant mutations, role changes and authentication outcomes. Redact authorization headers, request bodies containing credentials, passwords, hashes and sensitive attributes. Avoid user or tenant identifiers as unbounded metrics labels.
 - Require Basic for all application HTTP endpoints. Use non-HTTP process or TCP probes for liveness; use a local authenticated or database readiness check rather than opening an unauthenticated data endpoint.
@@ -430,10 +439,9 @@ Document an access-controlled, out-of-band recovery procedure for lost platform 
 ```text
 cmd/scim-apiserver/        server entry point
 internal/authn/            Basic parsing, password verification, principal
-internal/authz/            operation and attribute authorization
 internal/scim/             HTTP handlers, SCIM schemas, filter/PATCH semantics
 internal/admin/            non-SCIM handlers
-internal/directory/        user, group, tenant, domain services
+internal/directory/        directory operations, authorization, transactions
 internal/store/postgres/   migrations and repositories
 internal/audit/            audit logging
 internal/config/           validated deployment configuration
@@ -451,7 +459,7 @@ Use idiomatic Go, context-aware database calls, small interfaces at real boundar
 - Versioned migrations; constraints; test PostgreSQL deployment.
 - Initialize the system operator securely at deployment; atomically provision the first ordinary tenant, domain and administrator through the administrative API.
 - Basic middleware and immutable principal context; successful and invalid credential paths.
-- Integration tests: missing/malformed credentials and challenges; unknown account and wrong password; account/tenant inactive; wrong tenant domain; rate limiting; DB outage fails closed.
+- Integration tests: missing/malformed credentials and challenges; unknown account and wrong password; account/tenant inactive; wrong tenant domain, password capacity exhaustion, and fail-closed database outages.
 
 ### M2 — SCIM User and /Me
 
@@ -468,9 +476,9 @@ Use idiomatic Go, context-aware database calls, small interfaces at real boundar
 
 ### M4 — Operational hardening
 
-- TLS and secure configuration; rate limiter and concurrency controls; request/log redaction tests; administrative REST API examples; container build; non-hosted PostgreSQL integration test setup.
+- Native HTTP and optional HTTPS, credential-work admission controls, request and log redaction, REST examples, container builds, and local PostgreSQL integration tests.
 - Verify target RFC requirements and applicable errata, including optional-feature capability declarations. Test native /v2 routing and ingress-mounted prefixes, including canonical Location, meta.location and $ref URLs. Test against at least one independent SCIM client or a protocol conformance harness where feasible with Basic support.
-- Document service startup, migrations, bootstrap, tenant management, SCIM examples, supported optional features and known interoperability limitations. Include reproducible tests, lint/build commands and a minimal Docker Compose example containing only the service and PostgreSQL.
+- Document service startup, migrations, bootstrap, tenant management, SCIM examples, supported features and interoperability limits. Include reproducible tests, build and static analysis commands, and Docker Compose examples for both listeners. CI runs on pull requests and pushes to main and requires PostgreSQL integration tests to execute.
 
 ### Release gate
 

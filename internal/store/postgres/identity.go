@@ -48,108 +48,41 @@ func record(ctx context.Context, db executor, event audit.Event) error {
 	return safe(err)
 }
 
-func (s *Store) Record(ctx context.Context, event audit.Event) error {
-	return record(ctx, s.pool, event)
+func (q queries) Record(ctx context.Context, event audit.Event) error {
+	return record(ctx, q.db, event)
 }
 
-func insertDirectory(ctx context.Context, tx pgx.Tx, name, domain, kind string, admin directory.AdminCredential) (directory.Provisioned, error) {
-	out := directory.Provisioned{
-		Tenant:          directory.Tenant{ID: uuid.New(), Name: name},
-		Domain:          directory.Domain{ID: uuid.New(), Name: domain},
-		AdministratorID: admin.ID,
-	}
-	tenantSQL := "INSERT INTO tenants (id,name) VALUES ($1,$2) RETURNING active,created_at,updated_at"
-	domainSQL := "INSERT INTO domains (id,tenant_id,canonical_name) VALUES ($1,$2,$3) RETURNING created_at"
-	if kind == "system" {
-		tenantSQL = "INSERT INTO tenants (id,name,kind) VALUES ($1,$2,'system') RETURNING active,created_at,updated_at"
-		domainSQL = "INSERT INTO domains (id,tenant_id,canonical_name,tenant_kind) VALUES ($1,$2,$3,'system') RETURNING created_at"
-	}
-	err := tx.QueryRow(ctx, tenantSQL, out.Tenant.ID, name).Scan(&out.Tenant.Active, &out.Tenant.Created, &out.Tenant.Modified)
-	if err != nil {
-		return out, safe(err)
-	}
-	err = tx.QueryRow(ctx, domainSQL, out.Domain.ID, out.Tenant.ID, domain).Scan(&out.Domain.Created)
-	if err != nil {
-		return out, safe(err)
-	}
-	return out, insertAdmin(ctx, tx, out.Tenant.ID, out.Domain.ID, kind, admin)
-}
-
-func insertAdmin(ctx context.Context, tx pgx.Tx, tenant, domain uuid.UUID, kind string, admin directory.AdminCredential) error {
+func (q queries) InsertAdministrator(ctx context.Context, u directory.User, kind, hash string) error {
 	sql := `INSERT INTO users (id,tenant_id,domain_id,canonical_username,user_name,password_hash,tenant_admin,profile)
 		VALUES ($1,$2,$3,$4,$4,$5,true,$6)`
 	if kind == "system" {
 		sql = `INSERT INTO users (id,tenant_id,domain_id,canonical_username,user_name,password_hash,tenant_kind,platform_admin,profile)
 			VALUES ($1,$2,$3,$4,$4,$5,'system',true,$6)`
 	}
-	_, err := tx.Exec(ctx, sql, admin.ID, tenant, domain, admin.Login, admin.Hash, adminProfile(admin.DisplayName))
+	_, err := q.db.Exec(ctx, sql, u.ID, u.TenantID, u.DomainID, u.UserName, hash, u.Profile)
 	return safe(err)
 }
 
-func adminProfile(name string) map[string]string {
-	profile := make(map[string]string)
-	if name != "" {
-		profile["displayName"] = name
-	}
-	return profile
-}
-
-func (s *Store) Provision(ctx context.Context, actor uuid.UUID, name, domain string, admin directory.AdminCredential) (directory.Provisioned, error) {
-	var out directory.Provisioned
-	tx, err := s.pool.Begin(ctx)
+func (q queries) SystemInitialized(ctx context.Context) (bool, error) {
+	var exists, active bool
+	err := q.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM tenants WHERE kind='system'),
+		EXISTS (SELECT 1 FROM users WHERE tenant_kind='system' AND active AND platform_admin)`).Scan(&exists, &active)
 	if err != nil {
-		return out, safe(err)
+		return false, safe(err)
 	}
-	defer tx.Rollback(ctx)
-	out, err = insertDirectory(ctx, tx, name, domain, "ordinary", admin)
-	if err != nil {
-		return out, err
+	if exists && !active {
+		return false, directory.ErrUninitialized
 	}
-	err = record(ctx, tx, audit.Event{Actor: actor, Tenant: out.Tenant.ID, Target: out.Tenant.ID, Action: "tenant.create", TargetType: "Tenant", Success: true})
-	if err != nil {
-		return out, err
-	}
-	return out, safe(tx.Commit(ctx))
-}
-
-func (s *Store) Bootstrap(ctx context.Context, prepare func() (directory.AdminCredential, error)) error {
-	return s.transact(ctx, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", bootstrapLock); err != nil {
-			return safe(err)
-		}
-		var exists bool
-		if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM tenants WHERE kind='system')").Scan(&exists); err != nil {
-			return safe(err)
-		}
-		if exists {
-			return requireOperator(ctx, tx)
-		}
-		admin, err := prepare()
-		if err != nil {
-			return err
-		}
-		out, err := insertDirectory(ctx, tx, "System", authn.SystemDomain, "system", admin)
-		if err != nil {
-			return err
-		}
-		return record(ctx, tx, audit.Event{Tenant: out.Tenant.ID, Target: admin.ID, Action: "system.bootstrap", TargetType: "User", Success: true})
-	})
-}
-
-func requireOperator(ctx context.Context, tx pgx.Tx) error {
-	var active bool
-	err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM users WHERE tenant_kind='system' AND active AND platform_admin)").Scan(&active)
-	if err != nil {
-		return safe(err)
-	}
-	if !active {
-		return directory.ErrUninitialized
-	}
-	return nil
+	return exists, nil
 }
 
 func (s *Store) CheckOperator(ctx context.Context) error {
-	return pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
-		return requireOperator(ctx, tx)
-	})
+	exists, err := s.SystemInitialized(ctx)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return directory.ErrUninitialized
+	}
+	return nil
 }

@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"io"
 	stdlog "log"
@@ -71,20 +70,13 @@ func run(args []string, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	service := directory.Service{Provisioner: store, Management: store, Passwords: passwords}
+	service := directory.Service{Repo: store, Passwords: passwords}
 	if mode == "recover" {
 		input, err := config.ReadAdmin(cfg.BootstrapFile)
 		if err != nil {
 			return err
 		}
-		credential, err := service.PrepareAdmin(start, input)
-		if err != nil {
-			return err
-		}
-		if credential.Domain != authn.SystemDomain {
-			return directory.ErrInvalid
-		}
-		return store.RecoverOperator(start, credential)
+		return service.RecoverOperator(start, input)
 	}
 	if mode == "bootstrap" || cfg.BootstrapFile != "" {
 		err := service.Bootstrap(start, func() (directory.NewAdmin, error) {
@@ -98,13 +90,9 @@ func run(args []string, log *slog.Logger) error {
 		return err
 	}
 	done()
-	limiter, err := authn.NewLimiter(cfg.Limits)
-	if err != nil {
-		return err
-	}
-	authentication := authn.Middleware{Store: store, Passwords: passwords, Limiter: limiter, Audit: store, Error: httpapi.Error}
-	adminAPI := admin.Handler{Directory: service, Audit: store}
-	scimAPI := scim.Handler{Users: store, Groups: store, Passwords: passwords, Audit: store, BaseURL: cfg.BaseURL}
+	authentication := authn.Middleware{Store: store, Passwords: passwords, Audit: store, Error: httpapi.Error}
+	adminAPI := admin.Handler{Directory: service}
+	scimAPI := scim.Handler{Directory: service, BaseURL: cfg.BaseURL}
 	routes := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if httpapi.IsSCIM(r) {
 			scimAPI.ServeHTTP(w, r)
@@ -116,10 +104,7 @@ func run(args []string, log *slog.Logger) error {
 		}
 		httpapi.Error(w, r, http.StatusNotFound, "Resource does not exist.")
 	})
-	key, err := tls.LoadX509KeyPair(cfg.TLSCert, cfg.TLSKey)
-	if err != nil {
-		return errors.New("cannot load configured TLS credentials")
-	}
+
 	observer := &httpapi.Observer{Log: log}
 	go observer.Metrics(ctx)
 	go pruneAudit(ctx, store, log, cfg.AuditRetention)
@@ -128,22 +113,28 @@ func run(args []string, log *slog.Logger) error {
 		ErrorLog:          stdlog.New(io.Discard, "", 0),
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second,
 		IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10,
-		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{key}},
+		TLSConfig: cfg.TLS,
 	}
 	errs := make(chan error, 1)
-	go func() { errs <- server.ListenAndServeTLS("", "") }()
+	go func() {
+		if cfg.TLS != nil {
+			errs <- server.ListenAndServeTLS("", "")
+			return
+		}
+		errs <- server.ListenAndServe()
+	}()
 	log.Info("scim-apiserver started")
 	select {
 	case err := <-errs:
 		if !errors.Is(err, http.ErrServerClosed) {
-			return errors.New("HTTPS server failed")
+			return errors.New("HTTP server failed")
 		}
 	case <-ctx.Done():
 		shutdown, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		if server.Shutdown(shutdown) != nil {
 			_ = server.Close()
-			return errors.New("HTTPS server shutdown timed out")
+			return errors.New("HTTP server shutdown timed out")
 		}
 	}
 	return nil

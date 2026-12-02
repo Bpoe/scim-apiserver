@@ -34,16 +34,12 @@ services:
     build: .
     environment:
       SCIM_DATABASE_URL_FILE: /run/secrets/runtime-db
-      SCIM_PUBLIC_BASE_URL: ${SCIM_PUBLIC_BASE_URL:-https://localhost:8443/v2}
-      SCIM_TLS_CERT_FILE: /run/secrets/tls-cert
-      SCIM_TLS_KEY_FILE: /run/secrets/tls-key
+      SCIM_PUBLIC_BASE_URL: ${SCIM_PUBLIC_BASE_URL:-http://localhost:8443/v2}
     depends_on:
       db:
         condition: service_healthy
     secrets:
       - runtime-db
-      - tls-cert
-      - tls-key
     ports:
       - "127.0.0.1:${SCIM_HOST_PORT:-8443}:8443"
     read_only: true
@@ -63,9 +59,6 @@ secrets:
     file: ${SCIM_LOCAL_DIR:-./local}/runtime-password
   runtime-db:
     file: ${SCIM_LOCAL_DIR:-./local}/runtime-db
-  tls-cert:
-    file: ${SCIM_LOCAL_DIR:-./local}/tls.crt
-  tls-key:
-    file: ${SCIM_LOCAL_DIR:-./local}/tls.key
+
 volumes:
   database:

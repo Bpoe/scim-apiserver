@@ -3,14 +3,12 @@ package integration
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/Bpoe/scim-apiserver/internal/admin"
 	"github.com/Bpoe/scim-apiserver/internal/authn"
@@ -37,6 +35,9 @@ func database(t *testing.T) (*postgres.Store, *pgx.Conn, string) {
 	t.Helper()
 	dsn := os.Getenv("SCIM_TEST_DATABASE_URL")
 	if dsn == "" {
+		if os.Getenv("SCIM_TEST_REQUIRE_DATABASE") == "1" {
+			t.Fatal("SCIM_TEST_DATABASE_URL is required")
+		}
 		t.Skip("configure SCIM_TEST_DATABASE_URL with permission to create disposable databases")
 	}
 	ctx := context.Background()
@@ -84,12 +85,12 @@ func database(t *testing.T) (*postgres.Store, *pgx.Conn, string) {
 	return store, db, dsn
 }
 
-func setup(t *testing.T, limit int) fixture {
+func setup(t *testing.T) fixture {
 	t.Helper()
-	return setupBase(t, limit, "https://identity.example/v2")
+	return setupBase(t, "https://identity.example/v2")
 }
 
-func setupBase(t *testing.T, limit int, base string) fixture {
+func setupBase(t *testing.T, base string) fixture {
 	t.Helper()
 	store, db, dsn := database(t)
 	ctx := context.Background()
@@ -112,7 +113,7 @@ func setupBase(t *testing.T, limit int, base string) fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	service := directory.Service{Provisioner: store, Management: store, Passwords: passwords}
+	service := directory.Service{Repo: store, Passwords: passwords}
 	if err := service.Bootstrap(ctx, func() (directory.NewAdmin, error) {
 		return directory.NewAdmin{UserName: operator, Password: password}, nil
 	}); err != nil {
@@ -124,18 +125,14 @@ func setupBase(t *testing.T, limit int, base string) fixture {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	limiter, err := authn.NewLimiter(authn.LimitConfig{Account: limit, Source: 100, Keys: 100, Window: time.Minute})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return fixture{store: store, db: db, handler: handlerFor(store, passwords, limiter, base), baseURL: base, dsn: dsn}
+	return fixture{store: store, db: db, handler: handlerFor(store, passwords, base), baseURL: base, dsn: dsn}
 }
 
-func handlerFor(store *postgres.Store, passwords *authn.Passwords, limiter *authn.Limiter, base string) http.Handler {
-	m := authn.Middleware{Store: store, Passwords: passwords, Limiter: limiter, Audit: store, Error: httpapi.Error}
-	service := directory.Service{Provisioner: store, Management: store, Passwords: passwords}
-	adminAPI := admin.Handler{Directory: service, Audit: store}
-	scimAPI := scim.Handler{Users: store, Groups: store, Passwords: passwords, Audit: store, BaseURL: base}
+func handlerFor(store *postgres.Store, passwords *authn.Passwords, base string) http.Handler {
+	m := authn.Middleware{Store: store, Passwords: passwords, Audit: store, Error: httpapi.Error}
+	service := directory.Service{Repo: store, Passwords: passwords}
+	adminAPI := admin.Handler{Directory: service}
+	scimAPI := scim.Handler{Directory: service, BaseURL: base}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if httpapi.IsSCIM(r) {
 			scimAPI.ServeHTTP(w, r)
@@ -148,7 +145,6 @@ func handlerFor(store *postgres.Store, passwords *authn.Passwords, limiter *auth
 
 func request(handler http.Handler, method, path, user, pass, body string) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(method, path, strings.NewReader(body))
-	r.TLS = &tls.ConnectionState{Version: tls.VersionTLS13}
 	if user != "" {
 		r.SetBasicAuth(user, pass)
 	}
@@ -190,7 +186,7 @@ func status(t *testing.T, w *httptest.ResponseRecorder, want int) {
 }
 
 func TestFoundation(t *testing.T) {
-	f := setup(t, 3)
+	f := setup(t)
 	ctx := context.Background()
 	f.tenant(t, "example.org")
 	for _, input := range []struct{ user, pass string }{
@@ -227,11 +223,7 @@ func TestFoundation(t *testing.T) {
 		t.Fatal(err)
 	}
 	status(t, f.call("POST", "/admin/v1/tenants", "admin@example.org", password, "{}"), 401)
-	w := f.call("POST", "/admin/v1/tenants", "admin@example.org", password, "{}")
-	status(t, w, 429)
-	if w.Header().Get("Retry-After") == "" {
-		t.Fatal("rate limiting omitted Retry-After")
-	}
+
 	var tenants int
 	if err := f.db.QueryRow(ctx, "SELECT count(*) FROM tenants").Scan(&tenants); err != nil || tenants != 2 {
 		t.Fatalf("provisioning was not atomic: %d tenants, %v", tenants, err)

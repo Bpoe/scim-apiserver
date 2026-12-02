@@ -138,21 +138,29 @@ func listParameters(w http.ResponseWriter, r *http.Request) (searchRequest, erro
 	return out, nil
 }
 
-func searchFilter(s schema, params searchRequest) (directory.Query, error) {
-	q := directory.Query{Start: params.start, Count: params.count}
+func (h Handler) searchFilter(s schema, params searchRequest) (directory.Query, error) {
+	q := directory.Query{Users: s.id != GroupSchema, Groups: s.id != UserSchema, Start: params.start, Count: params.count}
 	if !params.hasFilter {
 		return q, nil
 	}
 	filter, err := parseFilter(s, params.filter)
-	q.Filter = filter
-	return q, err
+	if err != nil {
+		return q, err
+	}
+	if q.Users {
+		q.UserFilter = h.directoryFilter(filter, userSchema)
+	}
+	if q.Groups {
+		q.GroupFilter = h.directoryFilter(filter, groupSchema)
+	}
+	return q, nil
 }
 
-func list(w http.ResponseWriter, docs []directory.Document, total, start int) {
+func list(w http.ResponseWriter, docs []document, total, start int) {
 	if docs == nil {
-		docs = []directory.Document{}
+		docs = []document{}
 	}
-	httpapi.Write(w, http.StatusOK, httpapi.SCIM, directory.Document{
+	httpapi.Write(w, http.StatusOK, httpapi.SCIM, document{
 		"schemas": []string{messages + "ListResponse"}, "totalResults": total, "startIndex": start, "itemsPerPage": len(docs), "Resources": docs,
 	})
 }

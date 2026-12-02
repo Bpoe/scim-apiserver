@@ -7,7 +7,7 @@ Verified against PostgreSQL 17.12 with the race detector, plus `go build ./...` 
 - The executable checks migration versions and file checksums at startup. The same executable can apply migrations using a separately privileged deployment identity.
 - Bootstrap uses the fixed `identity.invalid` namespace and a mounted JSON secret. A PostgreSQL transaction advisory lock serializes initialization. The bootstrap secret is read only if the system tenant needs to be initialized.
 - Ordinary tenant provisioning creates the tenant, its first domain, its administrator and the success audit event in one transaction. Composite foreign keys protect domain ownership, the login suffix and group membership at the database boundary.
-- Authentication uses a shared PRECIS and IDNA login preparation path. Passwords use the PRECIS OpaqueString profile and Argon2id. A bounded in-process limiter uses canonical account and transport peer address. Authentication failures share the same external error.
+- Authentication uses a shared PRECIS and IDNA login preparation path. Passwords use the PRECIS OpaqueString profile and Argon2id. Authentication failures share the same external error.
 
 ## M2 — SCIM Users and /Me
 
@@ -32,7 +32,7 @@ Verified with the race detector against PostgreSQL, plus build and vet.
 The final build used Go 1.26.11 and PostgreSQL 17.12. It passed the race-enabled unit and integration suite, `go build ./...`, `go vet ./...`, `go mod verify`, the Compose build and clean startup, and the independent Python standard-library HTTPS harness. The Go vulnerability scan reported zero reachable findings. The toolchain and dependency pins were updated in response to the initial scan. [Go vulnerability scanning](https://go.dev/doc/security/vuln/)
 
 - The Compose example uses separate bootstrap/migration and runtime database credentials. The application runs as a non-root user on a read-only container filesystem. A database-backed readiness command uses the runtime connection.
-- The service enforces HTTPS and deliberately ignores forwarding headers. TLS 1.3, TLS 1.2 and prefix stripping with verified upstream TLS were exercised. Canonical URLs use configuration supplied by the deployment.
+- The HTTPS installation was exercised with TLS 1.2 and TLS 1.3. Canonical URLs use configuration supplied by the deployment.
 - Request logs emit IDs, status and latency. Audit events use fixed action names and scoped directory IDs. The tests exercised malformed and oversized requests, checked PostgreSQL and application logs for credential material, and verified audit retention and out-of-band operator recovery.
 - The SCIM RFC review covered authenticated tenancy, media and projection, PATCH behavior and discovery. Group `displayName` is required, resource type schema extensions are arrays, schema discovery emits the appropriate schema identifier and errors carry the actual HTTP status. [RFC 7643 errata](https://errata.rfc-editor.org/search/?rfc_number=7643) and [RFC 7644 errata](https://errata.rfc-editor.org/search/?rfc_number=7644)
 
@@ -48,3 +48,11 @@ The final build used Go 1.26.11 and PostgreSQL 17.12. It passed the race-enabled
 | Backup/restore preserves identities and credentials and migrations support upgrades | The integration suite restored a real PostgreSQL archive into an empty database, verified existing operator and consumer authentication and compared original UUIDs. A separate test migrated an initialized version 001 database to version 002 and verified preserved identities and credentials. |
 
 See [operations](OPERATIONS.md) for verification commands and [API examples](API.md) for client configuration and interoperability limits.
+
+## Code review refinements
+
+- The directory service now owns lifecycle policy, application authorization, mutation transactions, credential preparation, and audit outcomes. HTTP adapters serialize typed results. PostgreSQL returns typed entities and evaluates scoped filters without SCIM schema URIs or public URLs. Migrations and the database schema are unchanged.
+- User and Group edits build candidates outside the transaction. The service validates each operation, hashes only the final supplied password, and compares the persisted snapshot under the tenant lock. A changed snapshot triggers bounded replay. Mutations recheck the actor's role and active status in the same transaction as the write. A PostgreSQL regression paused password preparation while a second administrator revoked the actor's role and verified that the credential change failed.
+- A User profile is limited to 64 KiB serialized, 4,096 UTF-8 bytes per profile string or external ID, and 100 values per writable profile collection. Groups support up to 10,000 distinct members. POST, PUT and every PATCH candidate share the same limits. SQL value paths use real collection elements and preserve scalar null and presence semantics.
+- The default listener uses HTTP. Native HTTPS is enabled by a certificate and key. Production deployments supply TLS and rate limiting at the boundary. The service retains bounded Argon2id admission, request sizes, and connection and statement timeouts.
+- Domain unit tests run without HTTP or PostgreSQL. The PostgreSQL suite covers collection filters, atomic PATCH, tenant isolation, concurrent authorization and last-administrator protection. The independent protocol harness runs with both Compose listener modes. GitHub Actions runs formatting, build, vet, race-enabled tests with a required database, vulnerability scanning, and the container build and protocol checks.

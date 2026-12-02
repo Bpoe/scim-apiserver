@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestLogin(t *testing.T) {
@@ -73,25 +72,6 @@ func TestBasic(t *testing.T) {
 		if _, _, ok := parseBasic(bad); ok {
 			t.Errorf("invalid credentials accepted for %q", bad)
 		}
-	}
-}
-
-func TestLimits(t *testing.T) {
-	now := time.Now()
-	limiter, err := NewLimiter(LimitConfig{Account: 2, Source: 3, Keys: 10, Window: time.Minute})
-	if err != nil {
-		t.Fatal(err)
-	}
-	limiter.Failed("alex", "one", now)
-	limiter.Failed("alex", "two", now)
-	if limiter.Retry("alex", "other", now) != time.Minute {
-		t.Fatal("account limit did not apply across sources")
-	}
-	for range 3 {
-		limiter.Failed("", "three", now)
-	}
-	if limiter.Retry("new", "three", now) != time.Minute || limiter.Retry("alex", "three", now.Add(time.Minute)) != 0 {
-		t.Fatal("unexpected source limit or expiry")
 	}
 }
 

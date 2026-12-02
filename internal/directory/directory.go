@@ -1,4 +1,4 @@
-// Package directory validates directory changes and coordinates their persistence.
+// Package directory implements protocol-independent directory operations.
 package directory
 
 import (
@@ -8,6 +8,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Bpoe/scim-apiserver/internal/audit"
 	"github.com/Bpoe/scim-apiserver/internal/authn"
 	"github.com/google/uuid"
 )
@@ -19,92 +20,158 @@ var (
 	ErrForbidden     = errors.New("operation is forbidden")
 	ErrState         = errors.New("operation conflicts with the current directory state")
 	ErrUninitialized = errors.New("system operator is uninitialized")
+	errChanged       = errors.New("directory snapshot changed")
 )
 
+const ordinary = "ordinary"
+const system = "system"
+
 type Tenant struct {
-	ID       uuid.UUID `json:"id"`
-	Name     string    `json:"name"`
-	Active   bool      `json:"active"`
-	Created  time.Time `json:"created"`
-	Modified time.Time `json:"lastModified"`
+	ID       uuid.UUID
+	Name     string
+	Active   bool
+	Kind     string
+	Created  time.Time
+	Modified time.Time
 }
 
 type Domain struct {
-	ID      uuid.UUID `json:"id"`
-	Name    string    `json:"name"`
-	Created time.Time `json:"created"`
+	ID      uuid.UUID
+	Name    string
+	Created time.Time
 }
 
 type Provisioned struct {
-	Tenant          Tenant    `json:"tenant"`
-	Domain          Domain    `json:"domain"`
-	AdministratorID uuid.UUID `json:"administratorId"`
+	Tenant          Tenant
+	Domain          Domain
+	AdministratorID uuid.UUID
 }
 
 type NewAdmin struct {
-	UserName    string `json:"userName"`
-	DisplayName string `json:"displayName"`
-	Password    string `json:"password"`
+	UserName    string
+	DisplayName string
+	Password    string
 }
 
-type AdminCredential struct {
-	ID                               uuid.UUID
-	Login, Domain, DisplayName, Hash string
-}
-
-type Provisioner interface {
-	Provision(context.Context, uuid.UUID, string, string, AdminCredential) (Provisioned, error)
-	Bootstrap(context.Context, func() (AdminCredential, error)) error
+type PasswordPolicy interface {
+	Validate(string) error
+	Hash(context.Context, string) (string, error)
 }
 
 type Service struct {
-	Provisioner Provisioner
-	Management  ManagementRepository
-	Passwords   *authn.Passwords
+	Repo      Repository
+	Passwords PasswordPolicy
 }
 
-func ValidName(name string) bool {
+func validName(name string) bool {
 	return utf8.ValidString(name) && !strings.ContainsRune(name, 0) && strings.TrimSpace(name) != "" && utf8.RuneCountInString(name) <= 256
 }
 
-func (s Service) PrepareAdmin(ctx context.Context, input NewAdmin) (AdminCredential, error) {
-	login, domain, err := authn.Login(input.UserName)
-	if err != nil || (input.DisplayName != "" && !ValidName(input.DisplayName)) {
-		return AdminCredential{}, ErrInvalid
+type permission int
+
+const (
+	self permission = iota
+	tenantAdmin
+	platformAdmin
+)
+
+func authorized(p authn.Principal, required permission) bool {
+	if p.TenantID == uuid.Nil || p.UserID == uuid.Nil {
+		return false
 	}
-	hash, err := s.Passwords.Hash(ctx, input.Password)
-	if err != nil {
-		return AdminCredential{}, err
+	switch required {
+	case platformAdmin:
+		return p.PlatformAdmin
+	case tenantAdmin:
+		return p.TenantAdmin && !p.PlatformAdmin
+	default:
+		return true
 	}
-	return AdminCredential{ID: uuid.New(), Login: login, Domain: domain, DisplayName: input.DisplayName, Hash: hash}, nil
 }
 
-func (s Service) Provision(ctx context.Context, p authn.Principal, name, domain string, input NewAdmin) (Provisioned, error) {
-	if !p.PlatformAdmin {
-		return Provisioned{}, ErrForbidden
+// lockActor revalidates authority under the actor tenant's write lock.
+// Platform transactions lock their system tenant before any target tenant.
+func lockActor(ctx context.Context, tx Tx, p authn.Principal, need permission) error {
+	t, err := tx.LockTenant(ctx, p.TenantID)
+	if errors.Is(err, ErrNotFound) {
+		return ErrForbidden
 	}
-	assigned, err := authn.Domain(domain)
-	_, loginDomain, loginErr := authn.Login(input.UserName)
-	if err != nil || loginErr != nil || assigned == authn.SystemDomain || !ValidName(name) || loginDomain != assigned {
-		return Provisioned{}, ErrInvalid
-	}
-	admin, err := s.PrepareAdmin(ctx, input)
 	if err != nil {
-		return Provisioned{}, err
+		return err
 	}
-	return s.Provisioner.Provision(ctx, p.UserID, name, assigned, admin)
+	if !t.Active {
+		return ErrForbidden
+	}
+	access, err := tx.UserAccess(ctx, p.TenantID, p.UserID)
+	if errors.Is(err, ErrNotFound) {
+		return ErrForbidden
+	}
+	if err != nil {
+		return err
+	}
+	p.TenantAdmin, p.PlatformAdmin = access.TenantAdmin, access.PlatformAdmin
+	if !access.Active || !authorized(p, need) ||
+		need == platformAdmin && t.Kind != system || need == tenantAdmin && t.Kind != ordinary {
+		return ErrForbidden
+	}
+	return nil
 }
 
-func (s Service) Bootstrap(ctx context.Context, read func() (NewAdmin, error)) error {
-	return s.Provisioner.Bootstrap(ctx, func() (AdminCredential, error) {
-		admin, err := read()
-		if err != nil {
-			return AdminCredential{}, err
+func event(p authn.Principal, tenant, target uuid.UUID, action, kind string) audit.Event {
+	return audit.Event{Actor: p.UserID, Tenant: tenant, Target: target, Action: action, TargetType: kind}
+}
+
+func success(ctx context.Context, rec audit.Recorder, e audit.Event) error {
+	e.Success = true
+	return rec.Record(ctx, e)
+}
+
+func (s Service) failed(ctx context.Context, e audit.Event, err error) error {
+	if err == nil {
+		return nil
+	}
+	if auditErr := s.Repo.Record(ctx, e); auditErr != nil {
+		return auditErr
+	}
+	return err
+}
+
+// Reject records a privileged operation whose request could not be decoded.
+// Until scoped validation succeeds, client-supplied identifiers stay out of audit events.
+func (s Service) Reject(ctx context.Context, p authn.Principal, action, kind string, err error) error {
+	return s.failed(ctx, event(p, p.TenantID, uuid.Nil, action, kind), err)
+}
+
+func (s Service) mutate(ctx context.Context, p authn.Principal, need permission, e *audit.Event, fn func(Tx) error) error {
+	err := s.transaction(ctx, p, need, e, fn)
+	return s.failed(ctx, *e, err)
+}
+
+func (s Service) transaction(ctx context.Context, p authn.Principal, need permission, e *audit.Event, fn func(Tx) error) error {
+	if !authorized(p, need) {
+		return ErrForbidden
+	}
+	return s.Repo.Transact(ctx, func(tx Tx) error {
+		if err := lockActor(ctx, tx, p, need); err != nil {
+			return err
 		}
-		_, domain, err := authn.Login(admin.UserName)
-		if err != nil || domain != authn.SystemDomain {
-			return AdminCredential{}, ErrInvalid
+		if err := fn(tx); err != nil {
+			return err
 		}
-		return s.PrepareAdmin(ctx, admin)
+		return success(ctx, tx, *e)
 	})
+}
+
+func protectAdmin(ctx context.Context, tx Tx, user User) error {
+	if !user.Active || !(user.PlatformAdmin || user.TenantAdmin) {
+		return nil
+	}
+	other, err := tx.HasOtherActiveAdmin(ctx, user.TenantID, user.ID)
+	if err != nil {
+		return err
+	}
+	if !other {
+		return ErrState
+	}
+	return nil
 }

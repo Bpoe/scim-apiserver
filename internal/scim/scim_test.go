@@ -4,15 +4,12 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
-
-	"github.com/Bpoe/scim-apiserver/internal/authn"
-	"github.com/Bpoe/scim-apiserver/internal/directory"
 )
 
 func TestFilter(t *testing.T) {
-	doc := directory.Document{
+	doc := document{
 		"active": true, "userName": "alex@xn--bcher-kva.example",
-		"emails": []any{directory.Document{"type": "home", "value": "Alex@Example.ORG"}, directory.Document{"type": "work", "value": "alex@example.com"}},
+		"emails": []any{document{"type": "home", "value": "Alex@Example.ORG"}, document{"type": "work", "value": "alex@example.com"}},
 	}
 	for query, want := range map[string]bool{
 		`active eq true and userName EQ "Ａlex@Bücher.example"`:  true,
@@ -36,19 +33,18 @@ func TestFilter(t *testing.T) {
 }
 
 func TestPatchAndProjection(t *testing.T) {
-	doc := directory.Document{
+	doc := document{
 		"id": "identifier", "userName": "alex@example.org", "active": true,
-		"password": "must stay internal", directory.TenantSchema: directory.Document{"tenantId": "test"},
-		"emails": []any{directory.Document{"type": "home", "value": "one", "primary": true}, directory.Document{"type": "work", "value": "two"}},
+		"password": "must stay internal", TenantSchema: document{"tenantId": "test"},
+		"emails": []any{document{"type": "home", "value": "one", "primary": true}, document{"type": "work", "value": "two"}},
 	}
-	guard := selfGuard(authn.Principal{})
-	next, err := applyPatch(userSchema, doc, []operation{{Op: "replace", Path: `Emails[type eq "WORK"].primary`, Value: true}}, guard)
+	next, err := applyPatch(userSchema, doc, []operation{{Op: "replace", Path: `Emails[type eq "WORK"].primary`, Value: true}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	email := next["emails"].([]any)
-	if email[0].(directory.Document)["primary"] != false || email[1].(directory.Document)["primary"] != true ||
-		doc["emails"].([]any)[0].(directory.Document)["primary"] != true {
+	if email[0].(document)["primary"] != false || email[1].(document)["primary"] != true ||
+		doc["emails"].([]any)[0].(document)["primary"] != true {
 		t.Fatal("invalid primary selection or mutation of input")
 	}
 	p := project(next, userSchema, projection{include: []string{"emails.value", "password"}})
@@ -56,25 +52,24 @@ func TestPatchAndProjection(t *testing.T) {
 	if len(p) != 3 || strings.Contains(string(b), "internal") || strings.Contains(string(b), "primary") || strings.Contains(string(b), "work") {
 		t.Fatalf("incorrect projection %s", b)
 	}
-	for _, path := range []string{directory.TenantSchema + ":tenantId", "groups", "id", "active", "roles"} {
-		if _, err := applyPatch(userSchema, doc, []operation{{Op: "remove", Path: path}}, guard); err == nil {
+	for _, path := range []string{TenantSchema + ":tenantId", "groups", "id", "active"} {
+		if _, err := applyPatch(userSchema, doc, []operation{{Op: "remove", Path: path}}, nil); err == nil {
 			t.Errorf("protected path was accepted: %s", path)
 		}
 	}
 }
 
 func TestPatchTargetSemantics(t *testing.T) {
-	guard := selfGuard(authn.Principal{})
-	doc := directory.Document{
-		"name":   directory.Document{"givenName": "Alex", "familyName": "Original"},
-		"emails": []any{directory.Document{"value": "work@example.org", "type": "work"}},
+	doc := document{
+		"name":   document{"givenName": "Alex", "familyName": "Original"},
+		"emails": []any{document{"value": "work@example.org", "type": "work"}},
 	}
 	ops := []operation{
-		{Op: "replace", Path: "name", Value: directory.Document{"givenName": "Jordan"}},
-		{Op: "add", Path: "emails", Value: directory.Document{"type": "work", "value": "work@example.org"}},
+		{Op: "replace", Path: "name", Value: document{"givenName": "Jordan"}},
+		{Op: "add", Path: "emails", Value: document{"type": "work", "value": "work@example.org"}},
 		{Op: "remove", Path: `emails[type eq "missing"]`},
 	}
-	after, err := applyPatch(userSchema, doc, ops, guard)
+	after, err := applyPatch(userSchema, doc, ops, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +77,7 @@ func TestPatchTargetSemantics(t *testing.T) {
 	if name["givenName"] != "Jordan" || name["familyName"] != "Original" || len(after["emails"].([]any)) != 1 {
 		t.Fatal("complex replacement or repeated add changed unrelated values")
 	}
-	_, err = applyPatch(userSchema, doc, []operation{{Op: "replace", Path: `emails[type eq "missing"].value`, Value: "new@example.org"}}, guard)
+	_, err = applyPatch(userSchema, doc, []operation{{Op: "replace", Path: `emails[type eq "missing"].value`, Value: "new@example.org"}}, nil)
 	if err != noTarget() {
 		t.Fatalf("unmatched replacement error = %v", err)
 	}

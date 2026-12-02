@@ -2,8 +2,6 @@ package scim
 
 import (
 	"strings"
-
-	"github.com/Bpoe/scim-apiserver/internal/directory"
 )
 
 type projection struct{ include, exclude []string }
@@ -18,7 +16,7 @@ func splitAttributes(value string) []string {
 	return names
 }
 
-func project(doc directory.Document, s schema, p projection) directory.Document {
+func project(doc document, s schema, p projection) document {
 	type selection struct {
 		top      bool
 		children map[string]bool
@@ -44,7 +42,7 @@ func project(doc directory.Document, s schema, p projection) directory.Document 
 		return out
 	}
 	include, exclude := selectPaths(p.include), selectPaths(p.exclude)
-	out := make(directory.Document)
+	out := make(document)
 	for _, a := range s.attrs {
 		value, ok := doc[a.Name]
 		if !ok || a.Returned == "never" {
@@ -70,9 +68,9 @@ func project(doc directory.Document, s schema, p projection) directory.Document 
 }
 
 func projectChildren(raw any, attrs []attribute, include, exclude map[string]bool, includeAll bool) any {
-	one := func(v any) directory.Document {
+	one := func(v any) document {
 		obj, _ := bodyObject(v)
-		out := make(directory.Document)
+		out := make(document)
 		for _, a := range attrs {
 			value, ok := obj[a.Name]
 			if ok && a.Returned != "never" && (a.Returned == "always" ||

@@ -4,11 +4,8 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
-	"net"
 	"net/http"
-	"strconv"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/Bpoe/scim-apiserver/internal/audit"
@@ -44,7 +41,6 @@ type Credentials interface {
 type Middleware struct {
 	Store     Credentials
 	Passwords *Passwords
-	Limiter   *Limiter
 	Audit     audit.Recorder
 	Error     func(http.ResponseWriter, *http.Request, int, string)
 }
@@ -73,22 +69,17 @@ func parseBasic(headers []string) (string, string, bool) {
 
 func (m Middleware) Wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.TLS == nil || r.URL.User != nil {
-			m.Error(w, r, http.StatusBadRequest, "A TLS connection is required.")
+		if r.URL.User != nil {
+			m.Error(w, r, http.StatusBadRequest, "URL credentials are unsupported.")
 			return
 		}
 		ctx := r.Context()
-		now := time.Now()
-		source, _, err := net.SplitHostPort(r.RemoteAddr)
-		if err != nil {
-			source = r.RemoteAddr
-		}
+
 		user, password, parsed := parseBasic(r.Header.Values("Authorization"))
 		login, _, loginErr := Login(user)
 		event := audit.Event{Action: "authenticate", TargetType: "User"}
 		unavailable := func() { m.Error(w, r, http.StatusServiceUnavailable, "Authentication is unavailable.") }
 		fail := func() {
-			m.Limiter.Failed(login, source, now)
 			if m.Audit.Record(ctx, event) != nil {
 				unavailable()
 				return
@@ -96,11 +87,7 @@ func (m Middleware) Wrap(next http.Handler) http.Handler {
 			w.Header().Set("WWW-Authenticate", Challenge)
 			m.Error(w, r, http.StatusUnauthorized, "Valid credentials are required.")
 		}
-		if retry := m.Limiter.Retry(login, source, now); retry > 0 {
-			w.Header().Set("Retry-After", strconv.Itoa(int((retry+time.Second-1)/time.Second)))
-			m.Error(w, r, http.StatusTooManyRequests, "Too many authentication attempts.")
-			return
-		}
+
 		if !parsed || loginErr != nil {
 			fail()
 			return

@@ -65,10 +65,23 @@ func (p *Passwords) Prepare(raw string) (string, error) {
 	return prepared, nil
 }
 
-func (p *Passwords) Hash(ctx context.Context, raw string) (string, error) {
+func (p *Passwords) validate(raw string) (string, error) {
 	password, err := p.Prepare(raw)
 	if err != nil || utf8.RuneCountInString(password) < 15 {
 		return "", ErrPassword
+	}
+	return password, nil
+}
+
+func (p *Passwords) Validate(raw string) error {
+	_, err := p.validate(raw)
+	return err
+}
+
+func (p *Passwords) Hash(ctx context.Context, raw string) (string, error) {
+	password, err := p.validate(raw)
+	if err != nil {
+		return "", err
 	}
 	return p.hash(ctx, password, p.cost)
 }

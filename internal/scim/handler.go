@@ -7,19 +7,14 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/Bpoe/scim-apiserver/internal/audit"
 	"github.com/Bpoe/scim-apiserver/internal/authn"
-	"github.com/Bpoe/scim-apiserver/internal/authz"
 	"github.com/Bpoe/scim-apiserver/internal/directory"
 	"github.com/Bpoe/scim-apiserver/internal/httpapi"
 	"github.com/google/uuid"
 )
 
 type Handler struct {
-	Users     directory.UserRepository
-	Groups    directory.GroupRepository
-	Passwords *authn.Passwords
-	Audit     audit.Recorder
+	Directory directory.Service
 	BaseURL   string
 }
 
@@ -111,14 +106,14 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				writeError(w, directory.ErrNotFound)
 				return
 			}
-			h.user(w, r, uid, false)
+			h.user(w, r, uid)
 		}
 	case "Me":
 		if id != "" {
 			writeError(w, directory.ErrNotFound)
 			return
 		}
-		h.user(w, r, authn.FromContext(r.Context()).UserID, true)
+		h.user(w, r, authn.FromContext(r.Context()).UserID)
 	default:
 		writeError(w, directory.ErrNotFound)
 	}
@@ -130,8 +125,8 @@ func (h Handler) searchResources(w http.ResponseWriter, r *http.Request, s schem
 		return
 	}
 	p := authn.FromContext(r.Context())
-	if !authz.ManageDirectory(p) {
-		writeError(w, directory.ErrForbidden)
+	if err := h.Directory.RequireTenantAdmin(p); err != nil {
+		writeError(w, err)
 		return
 	}
 	params, err := listParameters(w, r)
@@ -139,86 +134,33 @@ func (h Handler) searchResources(w http.ResponseWriter, r *http.Request, s schem
 		writeError(w, err)
 		return
 	}
-	q, err := searchFilter(s, params)
+	q, err := h.searchFilter(s, params)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	var docs []directory.Document
-	var total int
-	switch s.id {
-	case directory.UserSchema:
-		docs, total, err = h.Users.ListUsers(r.Context(), p.TenantID, h.BaseURL, q)
-	case directory.GroupSchema:
-		docs, total, err = h.Groups.ListGroups(r.Context(), p.TenantID, h.BaseURL, q)
-	default:
-		docs, total, err = h.Groups.ListResources(r.Context(), p.TenantID, h.BaseURL, q)
-	}
+	entries, total, err := h.Directory.Search(r.Context(), p, q)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	for i, doc := range docs {
-		meta, _ := bodyObject(doc["meta"])
-		kind := userSchema
-		if meta["resourceType"] == "Group" {
-			kind = groupSchema
+	docs := make([]document, 0, len(entries))
+	for _, entry := range entries {
+		if entry.User != nil {
+			docs = append(docs, project(h.userDocument(*entry.User), userSchema, params.projection))
+		} else {
+			docs = append(docs, project(h.groupDocument(*entry.Group), groupSchema, params.projection))
 		}
-		docs[i] = project(doc, kind, params.projection)
 	}
 	list(w, docs, total, q.Start)
 }
 
-func (h Handler) failedMutation(w http.ResponseWriter, r *http.Request, event audit.Event, err error) {
-	if h.Audit.Record(r.Context(), event) != nil {
-		err = problem{503, "", "Operation is unavailable."}
-	}
-	writeError(w, err)
-}
-
-func respond(w http.ResponseWriter, doc directory.Document, s schema, params projection, status int) {
+func respond(w http.ResponseWriter, doc document, s schema, params projection, status int) {
 	meta, _ := bodyObject(doc["meta"])
-	if location := directory.String(meta, "location"); location != "" {
+	if location := stringAttr(meta, "location"); location != "" {
 		w.Header().Set("Location", location)
 	}
 	httpapi.Write(w, status, httpapi.SCIM, project(doc, s, params))
-}
-
-func (h Handler) createUser(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	p := authn.FromContext(ctx)
-	event := audit.Event{Actor: p.UserID, Tenant: p.TenantID, Action: "user.create", TargetType: "User"}
-	fail := func(err error) { h.failedMutation(w, r, event, err) }
-	if !authz.ManageDirectory(p) {
-		fail(directory.ErrForbidden)
-		return
-	}
-	params, err := resourceProjection(r)
-	if err != nil {
-		fail(err)
-		return
-	}
-	body, err := httpapi.Object(w, r)
-	if err != nil {
-		fail(err)
-		return
-	}
-	writable, err := userReplacement(body)
-	if err != nil {
-		fail(err)
-		return
-	}
-	change, err := h.userChange(ctx, p, writable, nil, true)
-	if err != nil {
-		fail(err)
-		return
-	}
-	doc, err := h.Users.CreateUser(ctx, p, h.BaseURL, change)
-	if err != nil {
-		fail(err)
-		return
-	}
-	respond(w, doc, userSchema, params, http.StatusCreated)
 }
 
 func resourceProjection(r *http.Request) (projection, error) {
@@ -232,102 +174,4 @@ func resourceProjection(r *http.Request) (projection, error) {
 		return p, invalidValue("Invalid projection parameters.")
 	}
 	return p, nil
-}
-
-func (h Handler) user(w http.ResponseWriter, r *http.Request, id uuid.UUID, me bool) {
-	ctx := r.Context()
-	p := authn.FromContext(ctx)
-	method := r.Method
-	if method != http.MethodGet && method != http.MethodPut && method != http.MethodPatch && method != http.MethodDelete {
-		httpapi.Allow(w, r, "GET, PUT, PATCH, DELETE")
-		return
-	}
-	lookup := h.Users.FindUser(ctx, p.TenantID, id)
-	if method == http.MethodGet {
-		if lookup != nil {
-			writeError(w, lookup)
-			return
-		}
-		if !authz.AccessUser(p, id) {
-			writeError(w, directory.ErrForbidden)
-			return
-		}
-		params, err := resourceProjection(r)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		doc, err := h.Users.GetUser(ctx, p.TenantID, id, h.BaseURL)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		respond(w, doc, userSchema, params, http.StatusOK)
-		return
-	}
-	event := audit.Event{Actor: p.UserID, Tenant: p.TenantID, Action: "user.update", TargetType: "User"}
-	if method == http.MethodDelete {
-		event.Action = "user.delete"
-	}
-	fail := func(err error) { h.failedMutation(w, r, event, err) }
-	if lookup != nil {
-		fail(lookup)
-		return
-	}
-	if !authz.AccessUser(p, id) {
-		fail(directory.ErrForbidden)
-		return
-	}
-	event.Target = id
-	params, err := resourceProjection(r)
-	if err != nil {
-		fail(err)
-		return
-	}
-	if method == http.MethodDelete {
-		if me || id == p.UserID || !authz.ManageDirectory(p) {
-			fail(directory.ErrForbidden)
-			return
-		}
-		if err := h.Users.DeleteUser(ctx, p, id); err != nil {
-			fail(err)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	body, err := httpapi.Object(w, r)
-	if err != nil {
-		fail(err)
-		return
-	}
-	var ops []operation
-	var replacement directory.Document
-	if method == http.MethodPatch {
-		ops, err = operations(body)
-	} else {
-		replacement, err = userReplacement(body)
-	}
-	if err != nil {
-		fail(err)
-		return
-	}
-	doc, err := h.Users.UpdateUser(ctx, p, id, h.BaseURL, func(before directory.Document) (directory.UserChange, error) {
-		next := replacement
-		if method == http.MethodPatch {
-			var err error
-			next, err = applyPatch(userSchema, before, ops, selfGuard(p))
-			if err != nil {
-				return directory.UserChange{}, err
-			}
-		} else if !authz.ManageDirectory(p) {
-			next = preserveProtected(next, before)
-		}
-		return h.userChange(ctx, p, next, before, false)
-	})
-	if err != nil {
-		fail(err)
-		return
-	}
-	respond(w, doc, userSchema, params, http.StatusOK)
 }

@@ -12,7 +12,42 @@ import (
 )
 
 type Store struct {
+	queries
 	pool *pgxpool.Pool
+}
+
+type connection interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+type queries struct{ db connection }
+
+func (s *Store) Transact(ctx context.Context, fn func(directory.Tx) error) error {
+	return s.transact(ctx, func(tx pgx.Tx) error { return fn(queries{db: tx}) })
+}
+
+func (s *Store) transact(ctx context.Context, fn func(pgx.Tx) error) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return safe(err)
+	}
+	defer tx.Rollback(ctx)
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return safe(tx.Commit(ctx))
+}
+
+func affected(tag pgconn.CommandTag, err error) error {
+	if err != nil {
+		return safe(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return directory.ErrNotFound
+	}
+	return nil
 }
 
 func Open(ctx context.Context, dsn string) (*Store, error) {
@@ -33,7 +68,7 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 		pool.Close()
 		return nil, errors.New("database is unavailable")
 	}
-	return &Store{pool: pool}, nil
+	return &Store{queries: queries{db: pool}, pool: pool}, nil
 }
 
 func (s *Store) Close() { s.pool.Close() }

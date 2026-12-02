@@ -2,20 +2,29 @@
 
 ## Local installation
 
-Run these commands from the repository root with Docker Compose and OpenSSL.
+Run these commands from the repository root with Docker Compose and OpenSSL. The default sample publishes HTTP to loopback for local testing.
 
 ```sh
 ./deploy/local-secrets.sh
 docker compose build scim-apiserver
+./deploy/local-init.sh
+curl --fail --silent --show-error --netrc-file local/operator.netrc \
+  -H 'Accept: application/scim+json' http://localhost:8443/v2/Me
+```
+
+For native HTTPS, select the TLS override for startup and subsequent Compose commands. The sample client trusts the generated local server certificate.
+
+```sh
+export COMPOSE_FILE=compose.yaml:compose.tls.yaml
 ./deploy/local-init.sh
 curl --fail --silent --show-error --cacert local/tls.crt \
   --netrc-file local/operator.netrc \
   -H 'Accept: application/scim+json' https://localhost:8443/v2/Me
 ```
 
-The script generates a self-signed server certificate for `localhost` and the example client trusts that certificate directly. It creates a private `local/` directory and refuses to overwrite an existing one. It starts PostgreSQL, applies migrations, initializes the operator and starts the API using a restricted PostgreSQL login. PostgreSQL has no published port. The HTTPS port binds to loopback. The database volume persists across restarts. Use `SCIM_HOST_PORT` and a corresponding `SCIM_PUBLIC_BASE_URL` to choose a different published port.
+The first script generates credentials and a self-signed certificate in a new private `local/` directory. The startup script starts PostgreSQL, applies migrations, initializes the operator, and starts the API using a restricted PostgreSQL login. PostgreSQL has no published port. The database volume persists across restarts. Set `SCIM_HOST_PORT` and a corresponding `SCIM_PUBLIC_BASE_URL` to choose a different port.
 
-The operator is `operator@identity.invalid` in this example. Provision the first ordinary tenant using the [administrative API](API.md). For a disposable installation, the [HTTPS harness](#verification) provisions and exercises two tenants automatically.
+The operator is `operator@identity.invalid` in this example. Provision the first ordinary tenant using the [administrative API](API.md). For a disposable installation, the [protocol harness](#verification) provisions and exercises two tenants automatically.
 
 ## Deploying the executable
 
@@ -32,7 +41,6 @@ SCIM_DATABASE_URL_FILE=/run/scim-deploy/database \
 
 SCIM_DATABASE_URL_FILE=/run/scim/runtime-database \
   SCIM_PUBLIC_BASE_URL=https://identity.example.com/v2 \
-  SCIM_TLS_CERT_FILE=/run/scim/tls.crt SCIM_TLS_KEY_FILE=/run/scim/tls.key \
   bin/scim-apiserver
 ```
 
@@ -40,9 +48,11 @@ The database roles must exist before migration. Create them using your database 
 
 The operator file contains `userName`, `password` and optionally `displayName`. Use an account in the reserved `identity.invalid` domain. Provision the file using a secret manager or an access-controlled deployment workflow. Initialization reads the secret only if the database needs its first platform operator. A repeated bootstrap preserves existing credentials. Apart from startup bootstrap in a deployment configured with a bootstrap file, runtime startup requires an initialized operator. It also requires the exact migration set expected by the executable.
 
-Configure ingress to strip the public prefix before forwarding and to connect to the service over verified TLS. For example, use `SCIM_PUBLIC_BASE_URL=https://identity.example.com/scim/v2` and forward `/scim/v2/Users` as `/v2/Users`. Preserve escaped schema identifiers when forwarding. The configured base determines Location, meta.location and reference URLs. The service ignores forwarding headers. Its source limiter uses the TCP peer, so traffic through a common proxy shares a source bucket. Configure client-level throttling at that proxy if needed.
+The serving command above uses an HTTP listener. Put it behind an HTTPS reverse proxy, API gateway, or ingress in production. Restrict direct backend access to that trusted proxy. Use a protected network for any HTTP hop carrying Basic credentials, or enable native HTTPS by mounting a PEM certificate chain and matching key and setting both `SCIM_TLS_CERT_FILE` and `SCIM_TLS_KEY_FILE`. Native HTTPS supports TLS 1.2 and 1.3. Apply rate limiting at the deployment boundary, including protection for unknown-account attempts. The server's `429` with `Retry-After` indicates exhausted credential processing capacity.
 
-Use a TCP or process liveness probe. For readiness, run `scim-apiserver ready` with the serving database secret. It checks database connectivity, migration versions and the initialized operator. The HTTP listener supports TLS 1.2 and 1.3 and requires TLS for application requests. Read-header, read, write and idle timeouts are 5, 15, 30 and 60 seconds. Request bodies are limited to 1 MiB and the HTTP header limit is 32 KiB.
+Configure ingress to strip the public prefix before forwarding. For example, set `SCIM_PUBLIC_BASE_URL=https://identity.example.com/scim/v2` and forward `/scim/v2/Users` as `/v2/Users`. Preserve escaped schema identifiers. The configured base determines Location, meta.location and reference URLs independently of the listener. The service ignores forwarding headers and requires Basic on every application endpoint.
+
+Use a TCP or process liveness probe. For readiness, run `scim-apiserver ready` with the serving database secret. It checks database connectivity, migration versions and the initialized operator. Read-header, read, write and idle timeouts are 5, 15, 30 and 60 seconds. Request bodies have a 1 MiB limit, the HTTP header limit is 32 KiB, and PostgreSQL has a 12-connection pool and 15-second statement timeout.
 
 ## Configuration
 
@@ -50,20 +60,18 @@ Use a TCP or process liveness probe. For readiness, run `scim-apiserver ready` w
 | --- | --- |
 | `SCIM_DATABASE_URL_FILE` or `SCIM_DATABASE_URL` | PostgreSQL connection string. Set one. Prefer the file. |
 | `SCIM_LISTEN` | `:8443` |
-| `SCIM_PUBLIC_BASE_URL` | Required for serving. HTTPS URL ending in `/v2`. |
-| `SCIM_TLS_CERT_FILE`, `SCIM_TLS_KEY_FILE` | Required PEM certificate chain and private key for serving. |
+| `SCIM_PUBLIC_BASE_URL` | Required for serving. HTTP or HTTPS URL ending in `/v2`. Use HTTPS for the public production URL. |
+| `SCIM_TLS_CERT_FILE`, `SCIM_TLS_KEY_FILE` | Optional matching PEM certificate chain and key. Omit both for HTTP or provide both for HTTPS. |
 | `SCIM_BOOTSTRAP_FILE` | Operator credential file for initialization or out-of-band recovery. |
 | `SCIM_RUNTIME_ROLE` | Existing runtime DB role to grant serving permissions during migration. |
 | `SCIM_PASSWORD_MAX_BYTES` | 1024 UTF-8 bytes after PRECIS. Accepted range 256–4096. |
 | `SCIM_ARGON_MEMORY_KIB`, `SCIM_ARGON_PASSES`, `SCIM_ARGON_LANES` | 65536 KiB, 3 passes, 4 lanes. |
 | `SCIM_ARGON_CONCURRENCY` | Four concurrent derivations by default. Argon2 work has a process-wide 512 MiB memory budget. |
-| `SCIM_RATE_ACCOUNT`, `SCIM_RATE_SOURCE` | Eight failures per canonical account and 32 per transport peer in each window. |
-| `SCIM_RATE_WINDOW_SECONDS`, `SCIM_RATE_KEYS` | 60-second window and at most 16,384 limiter keys by default. |
 | `SCIM_AUDIT_RETENTION_DAYS` | 365. Old audit events are pruned at startup and hourly. |
 
 Passwords require at least 15 Unicode code points after preparation. Preparation applies PRECIS OpaqueString, preserves case and space, and rejects oversized passwords. Successful authentication upgrades stored Argon2id parameters that trail policy. Measure the default cost on deployment hardware with the benchmark below before adjusting concurrency.
 
-Application logs are JSON with server-generated request IDs, status and latency. A per-process cumulative log record reports response classes and latency buckets every minute. Latency buckets end at 10, 50, 100, 250 and 1,000 ms, followed by an overflow bucket. SQL audit events record authenticated mutations, failed privileged actions and authentication outcomes when the database is available. Throttled requests and database outages appear in request logs. For PostgreSQL, use the Compose logging settings or their equivalent, including `log_error_verbosity=terse`, `log_parameter_max_length_on_error=0` and `log_min_error_statement=panic`. Keep statement and parameter logging disabled. Configure ingress logs and alerts to exclude request bodies, authorization headers and raw query strings. [PostgreSQL logging settings](https://www.postgresql.org/docs/17/runtime-config-logging.html)
+Application logs are JSON with server-generated request IDs, status and latency. A per-process cumulative log record reports response classes and latency buckets every minute. Latency buckets end at 10, 50, 100, 250 and 1,000 ms, followed by an overflow bucket. SQL audit events record authenticated mutations, failed privileged actions and authentication outcomes when the database is available. Capacity rejections and database outages appear in request logs. For PostgreSQL, use the Compose logging settings or their equivalent, including `log_error_verbosity=terse`, `log_parameter_max_length_on_error=0` and `log_min_error_statement=panic`. Keep statement and parameter logging disabled. Configure ingress logs and alerts to exclude request bodies, authorization headers and raw query strings. [PostgreSQL logging settings](https://www.postgresql.org/docs/17/runtime-config-logging.html)
 
 ## Upgrades, backup and restore
 
@@ -103,7 +111,7 @@ docker compose config --quiet
 docker compose build scim-apiserver
 ```
 
-For database integration tests, supply `SCIM_TEST_DATABASE_URL` for a local PostgreSQL instance and a test login with privileges to create disposable databases. Install `pg_dump` and `pg_restore` from the matching PostgreSQL major version. The backup test also uses libpq connection environment variables for TLS settings if required. The integration tests skip when the test connection string is absent.
+For database integration tests, supply `SCIM_TEST_DATABASE_URL` for a local PostgreSQL instance and a test login with privileges to create disposable databases. Install `pg_dump` and `pg_restore` from the matching PostgreSQL major version. The backup test also uses libpq connection environment variables for TLS settings if required. CI sets `SCIM_TEST_REQUIRE_DATABASE=1` so an absent database connection string fails the suite. Local runs can omit the connection string for unit tests only.
 
 ```sh
 SCIM_TEST_DATABASE_URL='host=/path/to/private/socket dbname=postgres' go test -count=1 -race ./...
@@ -124,10 +132,11 @@ SCIM_TEST_DATABASE_URL="host=$test_pg/socket port=55432 dbname=postgres sslmode=
   go test -count=1 -race ./...
 ```
 
-Run the independent Python 3 protocol harness against a disposable, freshly initialized Compose deployment. It sends HTTPS requests using the standard library, exercises the REST and SCIM interfaces, then removes the test tenants.
+Run the independent Python 3 protocol harness against a disposable, freshly initialized Compose deployment. The harness exercises the REST and SCIM interfaces and removes its test tenants. Run the command that matches the deployed listener.
 
 ```sh
-python3 test/protocol/check.py
+python3 test/protocol/check.py --allow-http --origin http://localhost:8443
+python3 test/protocol/check.py --origin https://localhost:8443
 ```
 
-Use `--origin`, `--base`, `--ca` and `--operator-file` for other endpoints, a prefixed ingress or alternate secret paths.
+Use `--origin`, `--base`, `--ca` and `--operator-file` for alternate endpoints, prefixed ingress or secret paths. HTTP harness requests are limited to explicit loopback tests.

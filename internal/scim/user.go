@@ -1,100 +1,175 @@
 package scim
 
 import (
-	"context"
 	"maps"
-	"reflect"
+	"net/http"
+	"sync"
+	"time"
 
 	"github.com/Bpoe/scim-apiserver/internal/authn"
-	"github.com/Bpoe/scim-apiserver/internal/authz"
 	"github.com/Bpoe/scim-apiserver/internal/directory"
+	"github.com/Bpoe/scim-apiserver/internal/httpapi"
+	"github.com/google/uuid"
 )
 
-func (h Handler) userChange(ctx context.Context, p authn.Principal, writable, before directory.Document, creating bool) (directory.UserChange, error) {
-	var c directory.UserChange
-	login, domain, err := authn.Login(directory.String(writable, "userName"))
-	if err != nil {
-		return c, invalidValue("A valid qualified userName is required.")
+func metadata(kind, location string, created, modified time.Time) document {
+	return document{"resourceType": kind, "location": location,
+		"created": created.UTC().Format(time.RFC3339Nano), "lastModified": modified.UTC().Format(time.RFC3339Nano)}
+}
+
+func (h Handler) userDocument(u directory.User) document {
+	out := maps.Clone(u.Profile)
+	if out == nil {
+		out = make(document)
 	}
-	c.Login, c.Domain = login, domain
-	if active, ok := writable["active"].(bool); ok {
-		c.Active = &active
+	out["schemas"] = []string{UserSchema, TenantSchema}
+	out["id"], out["userName"], out["active"] = u.ID.String(), u.UserName, u.Active
+	out[TenantSchema] = document{"tenantId": u.TenantID.String()}
+	out["meta"] = metadata("User", h.BaseURL+"/Users/"+u.ID.String(), u.Created, u.Modified)
+	if u.ExternalID != nil {
+		out["externalId"] = *u.ExternalID
 	}
-	if creating && c.Active == nil {
-		active := true
-		c.Active = &active
-	}
-	raw, changed := writable["password"].(string)
-	if creating && *c.Active && !changed {
-		return c, authn.ErrPassword
-	}
-	if !creating && !authz.ManageDirectory(p) {
-		if login != directory.String(before, "userName") || (c.Active != nil && *c.Active != before["active"]) {
-			return c, directory.ErrForbidden
+	if len(u.Groups) > 0 {
+		refs := make([]any, 0, len(u.Groups))
+		for _, g := range u.Groups {
+			refs = append(refs, document{"value": g.ID.String(), "display": g.Name, "type": "direct", "$ref": h.BaseURL + "/Groups/" + g.ID.String()})
 		}
-		for key, value := range writable {
-			if key != "userName" && key != "active" && !authz.SelfAttribute(key) && !reflect.DeepEqual(value, before[key]) {
-				return c, directory.ErrForbidden
-			}
-		}
+		out["groups"] = refs
 	}
-	if changed {
-		hash, err := h.Passwords.Hash(ctx, raw)
-		if err != nil {
-			return c, err
-		}
-		c.Password = &hash
-	}
-	c.Profile = make(directory.Document)
-	for key, value := range writable {
+	return out
+}
+
+func userChange(doc document, touched []string) directory.UserChange {
+	c := directory.UserChange{UserName: stringAttr(doc, "userName"), Touched: touched, Profile: make(directory.Profile)}
+	for key, value := range doc {
 		switch key {
-		case "userName", "active", "password", "id", "meta", "schemas", "groups", directory.TenantSchema:
+		case "userName", "id", "meta", "schemas", "groups", TenantSchema:
+		case "active":
+			if b, ok := value.(bool); ok {
+				c.Active = &b
+			}
+		case "password":
+			if raw, ok := value.(string); ok {
+				c.Password = &raw
+			}
 		case "externalId":
-			s := value.(string)
-			c.ExternalID = &s
+			if id, ok := value.(string); ok {
+				c.ExternalID = &id
+			}
 		default:
 			c.Profile[key] = value
 		}
 	}
-	return c, nil
+	return c
 }
 
-func userReplacement(input directory.Document) (directory.Document, error) {
-	if err := takeSchemas(input, userSchema.id, userSchema.extension); err != nil {
+func userReplacement(input document) (document, error) {
+	if err := takeSchemas(input, UserSchema, TenantSchema); err != nil {
 		return nil, err
 	}
 	return objectFields(input, userSchema.attrs, true)
 }
 
-func preserveProtected(writable, before directory.Document) directory.Document {
-	next := maps.Clone(writable)
-	for _, a := range userSchema.attrs {
-		if a.Name == "userName" || a.Name == "active" || authz.SelfAttribute(a.Name) || a.Mutability == "readOnly" {
-			continue
-		}
-		if value, ok := before[a.Name]; ok {
-			if _, supplied := next[a.Name]; !supplied {
-				next[a.Name] = value
-			}
-		}
+func (h Handler) createUser(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	p := authn.FromContext(ctx)
+	fail := func(err error) { writeError(w, h.Directory.Reject(ctx, p, "user.create", "User", err)) }
+	if err := h.Directory.RequireTenantAdmin(p); err != nil {
+		fail(err)
+		return
 	}
-	return next
+	params, err := resourceProjection(r)
+	if err != nil {
+		fail(err)
+		return
+	}
+	body, err := httpapi.Object(w, r)
+	if err != nil {
+		fail(err)
+		return
+	}
+	writable, err := userReplacement(body)
+	if err != nil {
+		fail(err)
+		return
+	}
+	u, err := h.Directory.CreateUser(ctx, p, userChange(writable, nil))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	respond(w, h.userDocument(u), userSchema, params, http.StatusCreated)
 }
 
-func selfGuard(p authn.Principal) patchGuard {
-	return func(a attribute, before, after any) error {
-		if a.Name == "active" && after == nil {
-			return mutability()
+func (h Handler) user(w http.ResponseWriter, r *http.Request, id uuid.UUID) {
+	ctx := r.Context()
+	p := authn.FromContext(ctx)
+	switch r.Method {
+	case http.MethodGet:
+		u, err := h.Directory.User(ctx, p, id)
+		if err != nil {
+			writeError(w, err)
+			return
 		}
-		if authz.ManageDirectory(p) || authz.SelfAttribute(a.Name) || (a.Name == "active" && before == after) {
-			return nil
+		params, err := resourceProjection(r)
+		if err != nil {
+			writeError(w, err)
+			return
 		}
-		if a.Name == "userName" {
-			raw, _ := after.(string)
-			if canonical, _, err := authn.Login(raw); err == nil && canonical == before {
-				return nil
+		respond(w, h.userDocument(u), userSchema, params, http.StatusOK)
+	case http.MethodDelete:
+		if _, err := h.Directory.User(ctx, p, id); err != nil {
+			writeError(w, h.Directory.Reject(ctx, p, "user.delete", "User", err))
+			return
+		}
+		if _, err := resourceProjection(r); err != nil {
+			writeError(w, h.Directory.Reject(ctx, p, "user.delete", "User", err))
+			return
+		}
+		if err := h.Directory.DeleteUser(ctx, p, id); err != nil {
+			writeError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	case http.MethodPut, http.MethodPatch:
+		var params projection
+		var ops []operation
+		var replacement document
+		decode := sync.OnceValue(func() error {
+			var err error
+			params, err = resourceProjection(r)
+			if err != nil {
+				return err
 			}
+			body, err := httpapi.Object(w, r)
+			if err != nil {
+				return err
+			}
+			if r.Method == http.MethodPatch {
+				ops, err = operations(body)
+			} else {
+				replacement, err = userReplacement(body)
+			}
+			return err
+		})
+		u, err := h.Directory.EditUser(ctx, p, id, func(before directory.User, emit func(directory.UserChange) error) error {
+			if err := decode(); err != nil {
+				return err
+			}
+			if r.Method == http.MethodPut {
+				return emit(userChange(replacement, nil))
+			}
+			_, err := applyPatch(userSchema, h.userDocument(before), ops, func(doc document, touched []string) error {
+				return emit(userChange(doc, touched))
+			})
+			return err
+		})
+		if err != nil {
+			writeError(w, err)
+			return
 		}
-		return directory.ErrForbidden
+		respond(w, h.userDocument(u), userSchema, params, http.StatusOK)
+	default:
+		httpapi.Allow(w, r, "GET, PUT, PATCH, DELETE")
 	}
 }

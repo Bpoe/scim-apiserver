@@ -6,9 +6,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/Bpoe/scim-apiserver/internal/audit"
 	"github.com/Bpoe/scim-apiserver/internal/authn"
-	"github.com/Bpoe/scim-apiserver/internal/authz"
 	"github.com/Bpoe/scim-apiserver/internal/directory"
 	"github.com/Bpoe/scim-apiserver/internal/httpapi"
 	"github.com/google/uuid"
@@ -16,7 +14,6 @@ import (
 
 type Handler struct {
 	Directory directory.Service
-	Audit     audit.Recorder
 }
 
 func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -89,30 +86,27 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	event := audit.Event{Actor: p.UserID, Tenant: tenant, Target: target, Action: action, TargetType: kind}
-	fail := func(err error) {
-		if h.Audit.Record(ctx, event) != nil {
-			err = errors.New("audit write failed")
-		}
-		writeError(w, r, err)
+	fail := func(err error) { writeError(w, r, h.Directory.Reject(ctx, p, action, kind, err)) }
+	var accessErr error
+	if explicit {
+		accessErr = h.Directory.RequirePlatformAdmin(p)
+	} else {
+		accessErr = h.Directory.RequireTenantAdmin(p)
 	}
-	if explicit && !p.PlatformAdmin || !explicit && !authz.ManageDirectory(p) {
-		event.Tenant, event.Target = p.TenantID, uuid.Nil
-		fail(directory.ErrForbidden)
+	if accessErr != nil {
+		fail(accessErr)
 		return
 	}
 	if parseErr != nil {
 		fail(parseErr)
 		return
 	}
-	if !explicit && target != uuid.Nil {
-		// Audit records do not attribute unresolved IDs to a tenant.
-		event.Target = uuid.Nil
-	}
-	repo := h.Directory.Management
+
 	var result any
 	var err error
 	status := http.StatusOK
+	decoded := true
+	decode := func(out any) error { err := httpapi.Body(w, r, out); decoded = err == nil; return err }
 	switch action {
 	case "tenant.create":
 		var input struct {
@@ -120,46 +114,62 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Domain        string             `json:"domain"`
 			Administrator directory.NewAdmin `json:"administrator"`
 		}
-		if err = httpapi.Body(w, r, &input); err == nil {
-			result, err = h.Directory.Provision(ctx, p, input.Name, input.Domain, input.Administrator)
+		if err = decode(&input); err == nil {
+			var out directory.Provisioned
+			out, err = h.Directory.Provision(ctx, p, input.Name, input.Domain, input.Administrator)
+			result = map[string]any{"tenant": tenantJSON(out.Tenant), "domain": domainJSON(out.Domain), "administratorId": out.AdministratorID}
 		}
 		status = http.StatusCreated
 	case "tenant.list":
 		var data []directory.Tenant
-		data, err = repo.ListOrdinaryTenants(ctx)
-		result = map[string]any{"tenants": data}
+		data, err = h.Directory.ListTenants(ctx, p)
+		tenants := make([]map[string]any, 0, len(data))
+		for _, t := range data {
+			tenants = append(tenants, tenantJSON(t))
+		}
+		result = map[string]any{"tenants": tenants}
 	case "tenant.read":
-		result, err = repo.GetOrdinaryTenant(ctx, tenant)
+		var out directory.Tenant
+		out, err = h.Directory.Tenant(ctx, p, tenant)
+		result = tenantJSON(out)
 	case "tenant.update":
 		var change directory.TenantUpdate
-		if err = httpapi.Body(w, r, &change); err == nil {
-			if change.Name == nil && change.Active == nil || change.Name != nil && !directory.ValidName(*change.Name) {
-				err = directory.ErrInvalid
-			} else {
-				result, err = repo.UpdateOrdinaryTenant(ctx, p.UserID, tenant, change)
-			}
+		if err = decode(&change); err == nil {
+			var out directory.Tenant
+			out, err = h.Directory.UpdateTenant(ctx, p, tenant, change)
+			result = tenantJSON(out)
 		}
 	case "tenant.delete":
-		err = repo.DeleteOrdinaryTenant(ctx, p.UserID, tenant)
+		err = h.Directory.DeleteTenant(ctx, p, tenant)
 		status = http.StatusNoContent
 	case "domain.list":
 		var data []directory.Domain
-		data, err = repo.ListOrdinaryDomains(ctx, tenant)
-		result = map[string]any{"domains": data}
+		if explicit {
+			data, err = h.Directory.PlatformDomains(ctx, p, tenant)
+		} else {
+			data, err = h.Directory.TenantDomains(ctx, p)
+		}
+		domains := make([]map[string]any, 0, len(data))
+		for _, d := range data {
+			domains = append(domains, domainJSON(d))
+		}
+		result = map[string]any{"domains": domains}
 	case "domain.assign":
 		var input struct {
 			Name string `json:"name"`
 		}
-		if err = httpapi.Body(w, r, &input); err == nil {
-			result, err = h.Directory.Assign(ctx, p, tenant, input.Name)
+		if err = decode(&input); err == nil {
+			var out directory.Domain
+			out, err = h.Directory.Assign(ctx, p, tenant, input.Name)
+			result = domainJSON(out)
 		}
 		status = http.StatusCreated
 	case "domain.remove":
-		err = repo.RemoveDomain(ctx, p.UserID, tenant, target)
+		err = h.Directory.RemoveDomain(ctx, p, tenant, target)
 		status = http.StatusNoContent
 	case "tenant.recovery":
 		var input directory.NewAdmin
-		if err = httpapi.Body(w, r, &input); err == nil {
+		if err = decode(&input); err == nil {
 			var id uuid.UUID
 			id, err = h.Directory.RecoverTenant(ctx, p, tenant, input)
 			result = map[string]uuid.UUID{"id": id}
@@ -167,28 +177,34 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusCreated
 	case "role.list":
 		var ids []uuid.UUID
-		ids, err = repo.ListTenantAdmins(ctx, tenant)
+		ids, err = h.Directory.ListTenantAdmins(ctx, p)
 		result = map[string]any{"tenantAdmins": ids}
 	case "role.grant", "role.revoke":
-		err = repo.SetTenantAdmin(ctx, p, target, method == http.MethodPut)
+		err = h.Directory.SetTenantAdmin(ctx, p, target, method == http.MethodPut)
 		status = http.StatusNoContent
 	}
 	if err != nil {
-		fail(err)
+		if !decoded {
+			fail(err)
+		} else {
+			writeError(w, r, err)
+		}
 		return
 	}
-	if method == http.MethodGet {
-		event.Success = true
-		if err := h.Audit.Record(ctx, event); err != nil {
-			writeError(w, r, err)
-			return
-		}
-	}
+
 	if status == http.StatusNoContent {
 		w.WriteHeader(status)
 		return
 	}
 	httpapi.Write(w, status, httpapi.JSON, result)
+}
+
+func tenantJSON(t directory.Tenant) map[string]any {
+	return map[string]any{"id": t.ID, "name": t.Name, "active": t.Active, "created": t.Created, "lastModified": t.Modified}
+}
+
+func domainJSON(d directory.Domain) map[string]any {
+	return map[string]any{"id": d.ID, "name": d.Name, "created": d.Created}
 }
 
 func parseID(raw string) (uuid.UUID, error) {

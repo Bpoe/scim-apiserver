@@ -4,28 +4,25 @@ import (
 	"context"
 	"time"
 
-	"github.com/Bpoe/scim-apiserver/internal/directory"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
 
-func (s *Store) RecoverOperator(ctx context.Context, admin directory.AdminCredential) error {
-	return s.transact(ctx, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", bootstrapLock); err != nil {
-			return safe(err)
-		}
-		var tenant uuid.UUID
-		if err := tx.QueryRow(ctx, "SELECT id FROM tenants WHERE kind='system' FOR UPDATE").Scan(&tenant); err != nil {
-			return safe(err)
-		}
-		var user uuid.UUID
-		err := tx.QueryRow(ctx, `UPDATE users SET password_hash=$3, active=true, updated_at=statement_timestamp()
-			WHERE tenant_id=$1 AND canonical_username=$2 AND platform_admin RETURNING id`, tenant, admin.Login, admin.Hash).Scan(&user)
-		if err != nil {
-			return safe(err)
-		}
-		return record(ctx, tx, managementEvent(uuid.Nil, tenant, user, "system.recover", "User"))
-	})
+func (q queries) LockBootstrap(ctx context.Context) error {
+	_, err := q.db.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", bootstrapLock)
+	return safe(err)
+}
+
+func (q queries) OperatorID(ctx context.Context, tenant uuid.UUID, login string) (uuid.UUID, error) {
+	var id uuid.UUID
+	err := q.db.QueryRow(ctx, `SELECT id FROM users WHERE tenant_id=$1
+		AND canonical_username=$2 AND platform_admin`, tenant, login).Scan(&id)
+	return id, safe(err)
+}
+
+func (q queries) ResetOperator(ctx context.Context, tenant, user uuid.UUID, hash string) error {
+	return affected(q.db.Exec(ctx, `UPDATE users SET password_hash=$3,active=true,updated_at=statement_timestamp()
+		WHERE tenant_id=$1 AND id=$2 AND platform_admin`, tenant, user, hash))
 }
 
 func (s *Store) PruneAudit(ctx context.Context, cutoff time.Time) (int64, error) {

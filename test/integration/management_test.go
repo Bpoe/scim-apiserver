@@ -9,7 +9,7 @@ import (
 )
 
 func TestManagement(t *testing.T) {
-	f := setup(t, 25)
+	f := setup(t)
 	a, b := f.tenant(t, "example.org"), f.tenant(t, "example.net")
 	const admin = "admin@example.org"
 	path := "/admin/v1/tenants/" + a.Tenant.ID.String()
@@ -95,7 +95,7 @@ func TestManagement(t *testing.T) {
 }
 
 func TestConcurrentLastAdministrator(t *testing.T) {
-	f := setup(t, 25)
+	f := setup(t)
 	tenant := f.tenant(t, "example.org")
 	const admin = "admin@example.org"
 	w := f.call("POST", "/v2/Users", admin, password, userJSON("other@example.org", nil))
@@ -114,7 +114,7 @@ func TestConcurrentLastAdministrator(t *testing.T) {
 	}()
 	close(begin)
 	a, b := <-results, <-results
-	if !(a == 204 && b == 409 || a == 409 && b == 200) {
+	if max(a, b) != 409 || (min(a, b) != 204 && min(a, b) != 200) {
 		t.Fatalf("unexpected concurrent outcomes %d and %d", a, b)
 	}
 	var active int

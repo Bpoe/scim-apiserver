@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the SCIM service over HTTPS using only Python's standard library."""
+"""Exercise the SCIM service over HTTP or HTTPS using only Python's standard library."""
 import argparse
 import base64
 import http.client
@@ -26,7 +26,7 @@ def patch(*operations):
 
 
 def run(origin, base, ca, operator):
-    context = ssl.create_default_context(cafile=ca)
+    context = ssl.create_default_context(cafile=ca) if origin.scheme == "https" else None
 
     def call(method, route, want, credentials=None, data=None, scim=True, headers=None):
         prefix = base if scim else "/admin/v1"
@@ -41,7 +41,10 @@ def run(origin, base, ca, operator):
             request_headers["Authorization"] = "Basic " + token
         if headers:
             request_headers.update(headers)
-        connection = http.client.HTTPSConnection(origin.hostname, origin.port, context=context, timeout=15)
+        if origin.scheme == "https":
+            connection = http.client.HTTPSConnection(origin.hostname, origin.port, context=context, timeout=15)
+        else:
+            connection = http.client.HTTPConnection(origin.hostname, origin.port, timeout=15)
         try:
             connection.request(method, prefix + route, body=raw, headers=request_headers)
             response = connection.getresponse()
@@ -145,18 +148,22 @@ def run(origin, base, ca, operator):
     for tenant, *_ in records:
         call("PATCH", "/tenants/" + tenant, 200, operator, {"active": False}, scim=False)
         call("DELETE", "/tenants/" + tenant, 204, operator, scim=False)
-    print("HTTPS SCIM protocol checks passed")
+    print(origin.scheme.upper() + " SCIM protocol checks passed")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--origin", default="https://localhost:8443")
+    parser.add_argument("--allow-http", action="store_true", help="allow HTTP to loopback for a disposable test")
     parser.add_argument("--base", default="/v2")
     parser.add_argument("--ca", default="local/tls.crt")
     parser.add_argument("--operator-file", default="local/operator.json")
     args = parser.parse_args()
     origin = urlsplit(args.origin)
-    verify(origin.scheme == "https" and origin.hostname and origin.username is None and not
-           (origin.path or origin.query or origin.fragment), "--origin must be an HTTPS origin")
+    loopback_http = (args.allow_http and origin.scheme == "http" and
+                     origin.hostname in ("localhost", "127.0.0.1", "::1"))
+    verify((origin.scheme == "https" or loopback_http) and origin.hostname and origin.username is None
+           and not (origin.path or origin.query or origin.fragment),
+           "--origin must be an HTTPS origin or explicit loopback HTTP test")
     identity = json.loads(Path(args.operator_file).read_text())
     run(origin, args.base, args.ca, (identity["userName"], identity["password"]))

@@ -3,24 +3,23 @@ package scim
 import (
 	"encoding/base64"
 	"strings"
-
-	"github.com/Bpoe/scim-apiserver/internal/directory"
 )
 
-func bodyObject(input any) (directory.Document, bool) {
-	switch obj := input.(type) {
-	case map[string]any:
-		return directory.Document(obj), obj != nil
-	case directory.Document:
-		return obj, obj != nil
-	default:
-		return nil, false
-	}
+type document = map[string]any
+
+func bodyObject(input any) (document, bool) {
+	obj, ok := input.(document)
+	return obj, ok && obj != nil
+}
+
+func stringAttr(doc document, key string) string {
+	value, _ := doc[key].(string)
+	return value
 }
 
 // objectFields resolves SCIM attribute names and validates writable values.
-func objectFields(input directory.Document, attrs []attribute, ignoreReadOnly bool) (directory.Document, error) {
-	result := make(directory.Document)
+func objectFields(input document, attrs []attribute, ignoreReadOnly bool) (document, error) {
+	result := make(document)
 	seen := make(map[string]bool)
 	for key, value := range input {
 		a, ok := findAttr(attrs, key)
@@ -114,7 +113,7 @@ func normalizeValue(a attribute, value any, ignoreReadOnly bool) (any, error) {
 	return nil, invalidValue("An attribute has the wrong type.")
 }
 
-func takeSchemas(input directory.Document, required string, optional string) error {
+func takeSchemas(input document, required string, optional string) error {
 	var raw any
 	found := false
 	for key, value := range input {

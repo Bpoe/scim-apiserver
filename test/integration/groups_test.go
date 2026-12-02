@@ -2,22 +2,22 @@ package integration
 
 import (
 	"context"
+	"github.com/Bpoe/scim-apiserver/internal/scim"
 	"net/url"
 	"strings"
 	"testing"
 
 	"errors"
-	"github.com/Bpoe/scim-apiserver/internal/directory"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func groupJSON(name string, members ...map[string]any) string {
-	return encode(map[string]any{"schemas": []string{directory.GroupSchema}, "displayName": name, "members": members})
+	return encode(map[string]any{"schemas": []string{scim.GroupSchema}, "displayName": name, "members": members})
 }
 
 func TestGroups(t *testing.T) {
-	f := setup(t, 25)
+	f := setup(t)
 	org, other := f.tenant(t, "example.org"), f.tenant(t, "example.net")
 	const admin = "admin@example.org"
 	const member = "alex@example.org"
@@ -83,7 +83,7 @@ func TestGroups(t *testing.T) {
 		t.Fatalf("filtered groups %s", w.Body)
 	}
 	w = f.call("POST", "/v2/.search", admin, password, encode(map[string]any{"schemas": []string{searchSchema},
-		"filter": directory.GroupSchema + `:displayName pr or userName sw "al"`}))
+		"filter": scim.GroupSchema + `:displayName pr or userName sw "al"`}))
 	status(t, w, 200)
 	if object(t, w)["totalResults"] != float64(2) {
 		t.Fatalf("mixed resource filter %s", w.Body)

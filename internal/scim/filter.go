@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/Bpoe/scim-apiserver/internal/authn"
-	"github.com/Bpoe/scim-apiserver/internal/directory"
 	"golang.org/x/text/cases"
 	"golang.org/x/text/language"
 )
@@ -15,6 +14,15 @@ import (
 const maxFilterLength = 4096
 
 var badFilter = errors.New("invalid filter expression")
+
+type filterExpr struct {
+	Resource, Op, Kind string
+	Path               []string
+	Many               []bool
+	CaseExact          bool
+	Value              any
+	Left, Right        *filterExpr
+}
 
 type filterToken struct {
 	text   string
@@ -83,7 +91,7 @@ func (p *filterParser) take(want string) bool {
 	return false
 }
 
-func parseFilter(s schema, raw string) (*directory.Filter, error) {
+func parseFilter(s schema, raw string) (*filterExpr, error) {
 	tokens, err := filterTokens(raw)
 	if err != nil {
 		return nil, err
@@ -96,27 +104,27 @@ func parseFilter(s schema, raw string) (*directory.Filter, error) {
 	return expr, nil
 }
 
-func (p *filterParser) expression(s schema, depth int) (*directory.Filter, error) {
+func (p *filterParser) expression(s schema, depth int) (*filterExpr, error) {
 	left, err := p.conjunction(s, depth)
 	for err == nil && p.take("or") {
-		var right *directory.Filter
+		var right *filterExpr
 		right, err = p.conjunction(s, depth)
-		left = &directory.Filter{Op: "or", Left: left, Right: right}
+		left = &filterExpr{Op: "or", Left: left, Right: right}
 	}
 	return left, err
 }
 
-func (p *filterParser) conjunction(s schema, depth int) (*directory.Filter, error) {
+func (p *filterParser) conjunction(s schema, depth int) (*filterExpr, error) {
 	left, err := p.atom(s, depth)
 	for err == nil && p.take("and") {
-		var right *directory.Filter
+		var right *filterExpr
 		right, err = p.atom(s, depth)
-		left = &directory.Filter{Op: "and", Left: left, Right: right}
+		left = &filterExpr{Op: "and", Left: left, Right: right}
 	}
 	return left, err
 }
 
-func (p *filterParser) atom(s schema, depth int) (*directory.Filter, error) {
+func (p *filterParser) atom(s schema, depth int) (*filterExpr, error) {
 	if depth > 16 {
 		return nil, badFilter
 	}
@@ -127,7 +135,7 @@ func (p *filterParser) atom(s schema, depth int) (*directory.Filter, error) {
 			return nil, badFilter
 		}
 		if not {
-			expr = &directory.Filter{Op: "not", Left: expr}
+			expr = &filterExpr{Op: "not", Left: expr}
 		}
 		return expr, nil
 	}
@@ -156,14 +164,15 @@ func (p *filterParser) atom(s schema, depth int) (*directory.Filter, error) {
 	return expr, err
 }
 
-func (p *filterParser) comparison(path []attribute, depth int) (*directory.Filter, error) {
+func (p *filterParser) comparison(path []attribute, depth int) (*filterExpr, error) {
 	a := path[len(path)-1]
 	if a.Returned == "never" {
 		return nil, badFilter
 	}
-	expr := &directory.Filter{Kind: a.Type, CaseExact: a.CaseExact}
+	expr := &filterExpr{Kind: a.Type, CaseExact: a.CaseExact}
 	for _, part := range path {
 		expr.Path = append(expr.Path, part.Name)
+		expr.Many = append(expr.Many, part.Multi)
 	}
 	if p.take("[") {
 		if !a.Multi || a.Type != "complex" {
@@ -234,10 +243,10 @@ func (p *filterParser) comparison(path []attribute, depth int) (*directory.Filte
 	return expr, nil
 }
 
-func valuesAt(doc directory.Document, path []string) []any {
+func valuesAt(doc document, path []string, many []bool) []any {
 	value := doc[path[0]]
 	values, ok := value.([]any)
-	if !ok {
+	if !ok && !many[0] {
 		values = []any{value}
 	}
 	if len(path) == 1 {
@@ -245,14 +254,13 @@ func valuesAt(doc directory.Document, path []string) []any {
 	}
 	var result []any
 	for _, v := range values {
-		if child, ok := bodyObject(v); ok {
-			result = append(result, valuesAt(child, path[1:])...)
-		}
+		child, _ := bodyObject(v)
+		result = append(result, valuesAt(child, path[1:], many[1:])...)
 	}
 	return result
 }
 
-func matches(f *directory.Filter, doc directory.Document) bool {
+func matches(f *filterExpr, doc document) bool {
 	switch f.Op {
 	case "and":
 		return matches(f.Left, doc) && matches(f.Right, doc)
@@ -261,7 +269,7 @@ func matches(f *directory.Filter, doc directory.Document) bool {
 	case "not":
 		return !matches(f.Left, doc)
 	}
-	for _, value := range valuesAt(doc, f.Path) {
+	for _, value := range valuesAt(doc, f.Path, f.Many) {
 		if f.Op == "value" {
 			if sub, ok := bodyObject(value); ok && matches(f.Left, sub) {
 				return true
@@ -275,7 +283,7 @@ func matches(f *directory.Filter, doc directory.Document) bool {
 	return false
 }
 
-func compare(f *directory.Filter, value any) bool {
+func compare(f *filterExpr, value any) bool {
 	if f.Op == "pr" {
 		if obj, ok := bodyObject(value); ok {
 			return len(obj) != 0
@@ -292,7 +300,11 @@ func compare(f *directory.Filter, value any) bool {
 	case bool:
 		return f.Op == "eq" && want == value || f.Op == "ne" && want != value
 	case time.Time:
-		got, err := time.Parse(time.RFC3339Nano, value.(string))
+		raw, ok := value.(string)
+		if !ok {
+			return false
+		}
+		got, err := time.Parse(time.RFC3339Nano, raw)
 		return err == nil && ordered(f.Op, got.Compare(want))
 	case string:
 		got, ok := value.(string)

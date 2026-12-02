@@ -3,12 +3,12 @@ package integration
 import (
 	"context"
 	"encoding/json"
+	"github.com/Bpoe/scim-apiserver/internal/scim"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
 
-	"github.com/Bpoe/scim-apiserver/internal/directory"
 	"github.com/Bpoe/scim-apiserver/internal/httpapi"
 )
 
@@ -24,7 +24,7 @@ func encode(v any) string {
 }
 
 func userJSON(login string, other map[string]any) string {
-	doc := map[string]any{"schemas": []string{directory.UserSchema}, "userName": login, "password": password}
+	doc := map[string]any{"schemas": []string{scim.UserSchema}, "userName": login, "password": password}
 	for key, value := range other {
 		doc[key] = value
 	}
@@ -53,7 +53,7 @@ func scimType(t *testing.T, w *httptest.ResponseRecorder, code int, kind string)
 }
 
 func TestUsersAndMe(t *testing.T) {
-	f := setup(t, 25)
+	f := setup(t)
 	org, netTenant := f.tenant(t, "example.org"), f.tenant(t, "example.net")
 	const orgAdmin = "admin@example.org"
 	const netAdmin = "admin@example.net"
@@ -61,12 +61,12 @@ func TestUsersAndMe(t *testing.T) {
 	a := f.call("POST", "/v2/Users", orgAdmin, password, userJSON("Ａlex@EXAMPLE.org", map[string]any{
 		"id": "ignored", "displayName": "Alex", "active": true, "name": map[string]any{"GiVenNaMe": "Alex", "familyName": "Smith"},
 		"emails": []map[string]any{{"value": "alex@example.org", "type": "work"}, {"value": "test@example.net", "type": "home"}},
-		"roles":  []map[string]any{{"value": "Administrator"}}, directory.TenantSchema: map[string]any{"tenantId": netTenant.Tenant.ID},
+		"roles":  []map[string]any{{"value": "Administrator"}}, scim.TenantSchema: map[string]any{"tenantId": netTenant.Tenant.ID},
 	}))
 	status(t, a, 201)
 	one := object(t, a)
 	id := one["id"].(string)
-	if one["userName"] != orgUser || one[directory.TenantSchema].(map[string]any)["tenantId"] != org.Tenant.ID.String() ||
+	if one["userName"] != orgUser || one[scim.TenantSchema].(map[string]any)["tenantId"] != org.Tenant.ID.String() ||
 		strings.Contains(a.Body.String(), password) || strings.Contains(a.Body.String(), "argon2") {
 		t.Fatal("incorrect creation response")
 	}
@@ -107,13 +107,13 @@ func TestUsersAndMe(t *testing.T) {
 	invalidRole := patch(map[string]any{"op": "add", "path": "roles", "value": []any{map[string]any{"value": "platform"}}})
 	status(t, f.call("PATCH", "/v2/Me", orgUser, password, invalidRole), 403)
 	badPatch := patch(map[string]any{"op": "replace", "path": "displayName", "value": "Rolled back"},
-		map[string]any{"op": "replace", "path": directory.TenantSchema + ":tenantId", "value": netTenant.Tenant.ID})
+		map[string]any{"op": "replace", "path": scim.TenantSchema + ":tenantId", "value": netTenant.Tenant.ID})
 	scimType(t, f.call("PATCH", "/v2/Me", orgUser, password, badPatch), 400, "mutability")
 	w = f.call("GET", "/v2/Me?attributes=name.givenName,password&tenantId="+netTenant.Tenant.ID.String(), orgUser, password, "")
 	status(t, w, 200)
 	projected := object(t, w)
 	if len(projected) != 4 || len(projected["name"].(map[string]any)) != 1 || projected["name"].(map[string]any)["givenName"] != "Alex" ||
-		projected[directory.TenantSchema].(map[string]any)["tenantId"] != org.Tenant.ID.String() {
+		projected[scim.TenantSchema].(map[string]any)["tenantId"] != org.Tenant.ID.String() {
 		t.Fatalf("incorrect projection %s", w.Body)
 	}
 	w = f.call("GET", "/v2/Me", orgUser, password, "")
@@ -131,7 +131,7 @@ func TestUsersAndMe(t *testing.T) {
 	}
 	status(t, f.call("GET", "/v2/Me", orgUser, password, ""), 401)
 	status(t, f.call("GET", "/v2/Me", orgUser, newPass, ""), 200)
-	w = f.call("PUT", "/v2/Me", orgUser, newPass, encode(map[string]any{"schemas": []string{directory.UserSchema}, "userName": "ALEX@example.org", "active": true}))
+	w = f.call("PUT", "/v2/Me", orgUser, newPass, encode(map[string]any{"schemas": []string{scim.UserSchema}, "userName": "ALEX@example.org", "active": true}))
 	status(t, w, 200)
 	replaced := object(t, w)
 	if replaced["displayName"] != nil || replaced["emails"] != nil || replaced["roles"] == nil {
@@ -144,7 +144,7 @@ func TestUsersAndMe(t *testing.T) {
 }
 
 func TestUsersSearchAndDiscovery(t *testing.T) {
-	f := setup(t, 25)
+	f := setup(t)
 	org, b := f.tenant(t, "example.org"), f.tenant(t, "example.net")
 	const admin = "admin@example.org"
 	for _, local := range []string{"al", "alex", "beth"} {
@@ -162,8 +162,8 @@ func TestUsersSearchAndDiscovery(t *testing.T) {
 		{`emails[type eq "home" and value ew ".org"]`, 3},
 		{`not (displayName pr)`, 1},
 		{`meta.created gt "2020-01-01T00:00:00Z"`, 4},
-		{directory.TenantSchema + `:TenantId eq "` + b.Tenant.ID.String() + `"`, 0},
-		{directory.TenantSchema + `:TenantId eq "` + org.Tenant.ID.String() + `"`, 4},
+		{scim.TenantSchema + `:TenantId eq "` + b.Tenant.ID.String() + `"`, 0},
+		{scim.TenantSchema + `:TenantId eq "` + org.Tenant.ID.String() + `"`, 4},
 		{`displayName eq "abc' OR 1=1 --"`, 0},
 	} {
 		w := f.call("GET", "/v2/Users?count=0&filter="+url.QueryEscape(tc.filter), admin, password, "")
@@ -200,9 +200,9 @@ func TestUsersSearchAndDiscovery(t *testing.T) {
 		t.Fatal("incorrect capability discovery")
 	}
 	status(t, f.call("GET", "/v2/ResourceTypes/User", admin, password, ""), 200)
-	w = f.call("GET", "/v2/Schemas/"+url.PathEscape(directory.TenantSchema), admin, password, "")
+	w = f.call("GET", "/v2/Schemas/"+url.PathEscape(scim.TenantSchema), admin, password, "")
 	status(t, w, 200)
-	if object(t, w)["id"] != directory.TenantSchema {
+	if object(t, w)["id"] != scim.TenantSchema {
 		t.Fatal("extension not discoverable")
 	}
 	w = f.call("OPTIONS", "/v2/Users", admin, password, "")
@@ -213,7 +213,7 @@ func TestUsersSearchAndDiscovery(t *testing.T) {
 }
 
 func TestWireValidation(t *testing.T) {
-	f := setup(t, 25)
+	f := setup(t)
 	f.tenant(t, "example.org")
 	const admin = "admin@example.org"
 	call := func(method, path, media, accept, body string) *httptest.ResponseRecorder {
@@ -233,7 +233,7 @@ func TestWireValidation(t *testing.T) {
 	status(t, call("GET", "/v2/Me", "", "text/plain", ""), 406)
 	scimType(t, call("GET", "/v3/Users", "", httpapi.SCIM, ""), 400, "invalidVers")
 	scimType(t, call("POST", "/v2/Users", httpapi.SCIM, httpapi.SCIM,
-		`{"schemas":["`+directory.UserSchema+`"],"userName":"x@example.org","USERNAME":"y@example.org"}`), 400, "invalidSyntax")
+		`{"schemas":["`+scim.UserSchema+`"],"userName":"x@example.org","USERNAME":"y@example.org"}`), 400, "invalidSyntax")
 	status(t, call("POST", "/v2/Users", httpapi.SCIM, httpapi.SCIM, strings.Repeat(" ", httpapi.MaxBody+1)), 413)
 	w := call("GET", "/v2/ServiceProviderConfig?attributes=filter.maxResults", "", httpapi.SCIM, "")
 	status(t, w, 200)
@@ -244,7 +244,7 @@ func TestWireValidation(t *testing.T) {
 }
 
 func TestInactiveUserLifecycleAndReservedRoles(t *testing.T) {
-	f := setup(t, 25)
+	f := setup(t)
 	org := f.tenant(t, "example.org")
 	const admin = "admin@example.org"
 	const employee = "inactive@example.org"
@@ -255,8 +255,9 @@ func TestInactiveUserLifecycleAndReservedRoles(t *testing.T) {
 	path := "/v2/Users/" + id
 	enable := map[string]any{"op": "replace", "path": "active", "value": true}
 	scimType(t, f.call("PATCH", path, admin, password, patch(enable)), 400, "invalidValue")
+	scimType(t, f.call("PATCH", path, admin, password, patch(enable, replace("password", password))), 400, "invalidValue")
 	status(t, f.call("PATCH", path, admin, password,
-		patch(enable, map[string]any{"op": "replace", "path": "password", "value": password})), 200)
+		patch(map[string]any{"op": "replace", "path": "password", "value": password}, enable)), 200)
 	status(t, f.call("GET", "/v2/Me", employee, password, ""), 200)
 	status(t, f.call("PATCH", "/v2/Me", operator, password,
 		patch(map[string]any{"op": "replace", "path": "active", "value": false})), 403)

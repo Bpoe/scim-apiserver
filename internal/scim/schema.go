@@ -5,11 +5,12 @@ import (
 	"net/url"
 	"strings"
 	"unicode/utf8"
-
-	"github.com/Bpoe/scim-apiserver/internal/directory"
 )
 
 const core = "urn:ietf:params:scim:schemas:core:2.0:"
+const UserSchema = core + "User"
+const GroupSchema = core + "Group"
+const TenantSchema = "https://github.com/Bpoe/scim-apiserver/scim/schemas/extension/tenant/1.0/User"
 const messages = "urn:ietf:params:scim:api:messages:2.0:"
 
 type attribute struct {
@@ -117,8 +118,8 @@ var userSchema = func() schema {
 	login.Uniqueness = "server"
 	password := exact(attr("password", "string"))
 	password.Mutability, password.Returned = "writeOnly", "never"
-	extension := readonly(complexAttr(directory.TenantSchema, false, tenantID), true)
-	return schema{id: directory.UserSchema, name: "User", extension: directory.TenantSchema, attrs: append(attrs,
+	extension := readonly(complexAttr(TenantSchema, false, tenantID), true)
+	return schema{id: UserSchema, name: "User", extension: TenantSchema, attrs: append(attrs,
 		login, attr("active", "boolean"), password, reference("profileUrl", "external"),
 		complexAttr("name", false, stringsAttrs("formatted", "familyName", "givenName", "middleName", "honorificPrefix", "honorificSuffix")...),
 		typical("emails", attr("value", "string"), "work", "home", "other"),
@@ -189,8 +190,8 @@ func immutable(a attribute) attribute {
 	return a
 }
 
-var groupSchema = schema{id: directory.GroupSchema, name: "Group", attrs: append(commonFields(), required(attr("displayName", "string")),
+var groupSchema = schema{id: GroupSchema, name: "Group", attrs: append(commonFields(), required(attr("displayName", "string")),
 	complexAttr("members", true, immutable(required(exact(attr("value", "string")))), readonly(reference("$ref", "User"), false),
 		immutable(canonical(attr("type", "string"), "User")), readonly(attr("display", "string"), false)))}
 
-var rootSchema = schema{attrs: append(append([]attribute{}, userSchema.attrs...), groupSchema.attrs...), extension: directory.TenantSchema}
+var rootSchema = schema{attrs: append(append([]attribute{}, userSchema.attrs...), groupSchema.attrs...), extension: TenantSchema}

@@ -5,8 +5,6 @@ import (
 	"maps"
 	"reflect"
 	"strings"
-
-	"github.com/Bpoe/scim-apiserver/internal/directory"
 )
 
 type operation struct {
@@ -15,7 +13,7 @@ type operation struct {
 	HasValue bool
 }
 
-func operations(input directory.Document) ([]operation, error) {
+func operations(input document) ([]operation, error) {
 	if err := takeSchemas(input, messages+"PatchOp", ""); err != nil {
 		return nil, err
 	}
@@ -80,7 +78,7 @@ func operations(input directory.Document) ([]operation, error) {
 
 type patchPath struct {
 	root, child attribute
-	filter      *directory.Filter
+	filter      *filterExpr
 }
 
 func resolvePatch(s schema, raw string) (patchPath, error) {
@@ -123,37 +121,45 @@ func resolvePatch(s schema, raw string) (patchPath, error) {
 	return target, nil
 }
 
-type patchGuard func(attribute, any, any) error
-
-func applyPatch(s schema, before directory.Document, ops []operation, guard patchGuard) (directory.Document, error) {
+// applyPatch emits a complete candidate after each operation. A pathless
+// operation can change several attributes before that candidate is validated.
+func applyPatch(s schema, before document, ops []operation, step func(document, []string) error) (document, error) {
 	doc := maps.Clone(before)
 	for _, op := range ops {
+		var touched []string
 		if op.Path != "" {
 			path, err := resolvePatch(s, op.Path)
 			if err != nil {
 				return nil, err
 			}
-			if err := patchAttribute(doc, path, op, guard); err != nil {
+			if err := patchAttribute(doc, path, op); err != nil {
 				return nil, err
 			}
-			continue
-		}
-		obj, ok := bodyObject(op.Value)
-		if !ok || len(obj) == 0 {
-			return nil, invalidValue("A pathless PATCH requires an attribute object.")
-		}
-		seen := map[string]bool{}
-		for key, value := range obj {
-			attrs, ok := s.resolve(key)
-			if !ok || len(attrs) != 1 {
-				return nil, invalidPath()
+			touched = append(touched, path.root.Name)
+		} else {
+			obj, ok := bodyObject(op.Value)
+			if !ok || len(obj) == 0 {
+				return nil, invalidValue("A pathless PATCH requires an attribute object.")
 			}
-			a := attrs[0]
-			if seen[a.Name] {
-				return nil, invalidSyntax("Duplicate PATCH attribute.")
+			seen := map[string]bool{}
+			for key, value := range obj {
+				attrs, ok := s.resolve(key)
+				if !ok || len(attrs) != 1 {
+					return nil, invalidPath()
+				}
+				a := attrs[0]
+				if seen[a.Name] {
+					return nil, invalidSyntax("Duplicate PATCH attribute.")
+				}
+				seen[a.Name] = true
+				if err := patchAttribute(doc, patchPath{root: a}, operation{Op: op.Op, Value: value, HasValue: true}); err != nil {
+					return nil, err
+				}
+				touched = append(touched, a.Name)
 			}
-			seen[a.Name] = true
-			if err := patchAttribute(doc, patchPath{root: a}, operation{Op: op.Op, Value: value, HasValue: true}, guard); err != nil {
+		}
+		if step != nil {
+			if err := step(doc, touched); err != nil {
 				return nil, err
 			}
 		}
@@ -161,7 +167,7 @@ func applyPatch(s schema, before directory.Document, ops []operation, guard patc
 	return doc, nil
 }
 
-func patchAttribute(doc directory.Document, path patchPath, op operation, guard patchGuard) error {
+func patchAttribute(doc document, path patchPath, op operation) error {
 	root := path.root
 	if root.Mutability == "readOnly" || path.child.Mutability == "readOnly" || path.child.Mutability == "immutable" {
 		return mutability()
@@ -184,11 +190,8 @@ func patchAttribute(doc directory.Document, path patchPath, op operation, guard 
 	if err != nil {
 		return err
 	}
-	if root.Required && value == nil {
+	if (root.Required || root.Name == "active") && value == nil {
 		return mutability()
-	}
-	if err := guard(root, before, value); err != nil {
-		return err
 	}
 	if value == nil {
 		delete(doc, root.Name)
@@ -237,7 +240,7 @@ func patchValue(a attribute, before any, op operation) (any, error) {
 	}
 	if a.Type == "complex" {
 		old, _ := bodyObject(before)
-		updated := make(directory.Document)
+		updated := make(document)
 		maps.Copy(updated, old)
 		added, _ := bodyObject(value)
 		maps.Copy(updated, added)
@@ -246,12 +249,12 @@ func patchValue(a attribute, before any, op operation) (any, error) {
 	return value, nil
 }
 
-func patchChild(entry directory.Document, child attribute, op operation) (any, error) {
+func patchChild(entry document, child attribute, op operation) (any, error) {
 	value, err := patchValue(child, entry[child.Name], op)
 	if err != nil {
 		return nil, err
 	}
-	next := make(directory.Document)
+	next := make(document)
 	maps.Copy(next, entry)
 	if value == nil {
 		delete(next, child.Name)

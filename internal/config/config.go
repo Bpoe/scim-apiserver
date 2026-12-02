@@ -3,6 +3,7 @@ package config
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,12 +21,12 @@ import (
 )
 
 type Config struct {
-	RuntimeRole                                               string
-	AuditRetention                                            time.Duration
-	Database, Listen, BaseURL, TLSCert, TLSKey, BootstrapFile string
-	Hash                                                      authn.Cost
-	PasswordMax, HashConcurrency                              int
-	Limits                                                    authn.LimitConfig
+	RuntimeRole                              string
+	AuditRetention                           time.Duration
+	Database, Listen, BaseURL, BootstrapFile string
+	Hash                                     authn.Cost
+	PasswordMax, HashConcurrency             int
+	TLS                                      *tls.Config
 }
 
 func Load(mode string) (Config, error) {
@@ -56,12 +57,8 @@ func Load(mode string) (Config, error) {
 		{"SCIM_ARGON_LANES", nil, int(authn.DefaultCost.Lanes), 1, 16},
 		{"SCIM_PASSWORD_MAX_BYTES", &c.PasswordMax, 1024, 256, 4096},
 		{"SCIM_ARGON_CONCURRENCY", &c.HashConcurrency, 4, 1, 64},
-		{"SCIM_RATE_ACCOUNT", &c.Limits.Account, 8, 1, 10000},
-		{"SCIM_RATE_SOURCE", &c.Limits.Source, 32, 1, 10000},
-		{"SCIM_RATE_KEYS", &c.Limits.Keys, 16384, 2, 1000000},
-		{"SCIM_RATE_WINDOW_SECONDS", nil, 60, 1, 3600},
 	}
-	var values [9]int
+	var values [5]int
 	for i, n := range numbers {
 		v := n.fallback
 		if raw := os.Getenv(n.key); raw != "" {
@@ -76,7 +73,6 @@ func Load(mode string) (Config, error) {
 		}
 	}
 	c.Hash = authn.Cost{Memory: uint32(values[0]), Passes: uint32(values[1]), Lanes: uint8(values[2])}
-	c.Limits.Window = time.Duration(values[8]) * time.Second
 	if mode == "bootstrap" || mode == "recover" {
 		return c, nil
 	}
@@ -100,20 +96,34 @@ func Load(mode string) (Config, error) {
 	if err != nil {
 		return c, err
 	}
-	c.TLSCert, c.TLSKey = os.Getenv("SCIM_TLS_CERT_FILE"), os.Getenv("SCIM_TLS_KEY_FILE")
-	if c.TLSCert == "" || c.TLSKey == "" {
-		return c, errors.New("configure SCIM_TLS_CERT_FILE and SCIM_TLS_KEY_FILE")
+	c.TLS, err = listenerTLS(os.Getenv("SCIM_TLS_CERT_FILE"), os.Getenv("SCIM_TLS_KEY_FILE"))
+	if err != nil {
+		return c, err
 	}
 	return c, nil
+}
+
+func listenerTLS(cert, key string) (*tls.Config, error) {
+	if cert == "" && key == "" {
+		return nil, nil
+	}
+	if cert == "" || key == "" {
+		return nil, errors.New("configure both SCIM_TLS_CERT_FILE and SCIM_TLS_KEY_FILE")
+	}
+	pair, err := tls.LoadX509KeyPair(cert, key)
+	if err != nil {
+		return nil, errors.New("cannot load configured TLS credentials")
+	}
+	return &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{pair}}, nil
 }
 
 func PublicBase(raw string) (string, error) {
 	raw = strings.TrimSuffix(raw, "/")
 	base, err := url.Parse(raw)
-	if err != nil || base.Scheme != "https" || base.Hostname() == "" || base.User != nil || base.RawQuery != "" ||
+	if err != nil || (base.Scheme != "https" && base.Scheme != "http") || base.Hostname() == "" || base.User != nil || base.RawQuery != "" ||
 		base.ForceQuery || strings.Contains(raw, "#") || base.RawPath != "" || path.Clean(base.Path) != base.Path ||
 		!strings.HasSuffix(base.Path, "/v2") {
-		return "", errors.New("SCIM_PUBLIC_BASE_URL must be an HTTPS URL with a path ending in /v2")
+		return "", errors.New("SCIM_PUBLIC_BASE_URL must be an HTTP or HTTPS URL with a path ending in /v2")
 	}
 	return raw, nil
 }

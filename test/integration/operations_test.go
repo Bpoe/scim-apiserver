@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"github.com/Bpoe/scim-apiserver/internal/scim"
 	"io"
 	"log/slog"
 	"net/http"
@@ -31,10 +32,14 @@ func TestHTTPSAndIngress(t *testing.T) {
 	for _, prefix := range []string{"", "/scim"} {
 		t.Run("prefix="+prefix, func(t *testing.T) {
 			base := "https://public.example" + prefix + "/v2"
-			f := setupBase(t, 25, base)
+			f := setupBase(t, base)
 			var log bytes.Buffer
 			observer := &httpapi.Observer{Log: slog.New(slog.NewJSONHandler(&log, nil))}
 			backend := httptest.NewTLSServer(httpapi.Request(observer.Wrap(f.handler)))
+			if prefix != "" {
+				backend.Close()
+				backend = httptest.NewServer(httpapi.Request(observer.Wrap(f.handler)))
+			}
 			defer backend.Close()
 			target, _ := url.Parse(backend.URL)
 			proxy := httputil.NewSingleHostReverseProxy(target)
@@ -72,8 +77,9 @@ func TestHTTPSAndIngress(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer w.Body.Close()
-				if w.StatusCode != want || w.TLS == nil || w.TLS.Version != tls.VersionTLS13 {
-					t.Fatalf("%s %s: status %d, expected %d with TLS 1.3", method, path, w.StatusCode, want)
+				expectTLS := !strings.HasPrefix(path, "/admin/") || prefix == ""
+				if w.StatusCode != want || expectTLS && (w.TLS == nil || w.TLS.Version != tls.VersionTLS13) || !expectTLS && w.TLS != nil {
+					t.Fatalf("%s %s: status %d, expected %d on the configured transport", method, path, w.StatusCode, want)
 				}
 				var doc map[string]any
 				if w.Header.Get("Content-Type") != "" && json.NewDecoder(w.Body).Decode(&doc) != nil {
@@ -102,10 +108,9 @@ func TestHTTPSAndIngress(t *testing.T) {
 			}
 			raw := httptest.NewRequest("GET", "/v2/Me", nil)
 			raw.Header.Set("X-Forwarded-Proto", "https")
-			raw.SetBasicAuth(operator, password)
 			result := httptest.NewRecorder()
 			f.handler.ServeHTTP(result, raw)
-			status(t, result, 400)
+			status(t, result, 401)
 			// Once requests complete, closing the servers joins their handlers.
 			edge.Close()
 			backend.Close()
@@ -123,7 +128,7 @@ func TestHTTPSAndIngress(t *testing.T) {
 }
 
 func TestOperatorRecoveryAndRetention(t *testing.T) {
-	f := setup(t, 25)
+	f := setup(t)
 	ctx := context.Background()
 	prior := f.call("GET", "/v2/Me", operator, password, "")
 	status(t, prior, 200)
@@ -132,13 +137,9 @@ func TestOperatorRecoveryAndRetention(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc := directory.Service{Provisioner: f.store, Passwords: passwords}
+	svc := directory.Service{Repo: f.store, Passwords: passwords}
 	secret := "New emergency operator password"
-	admin, err := svc.PrepareAdmin(ctx, directory.NewAdmin{UserName: operator, Password: secret})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := f.store.RecoverOperator(ctx, admin); err != nil {
+	if err := svc.RecoverOperator(ctx, directory.NewAdmin{UserName: operator, Password: secret}); err != nil {
 		t.Fatal(err)
 	}
 	status(t, f.call("GET", "/v2/Me", operator, password, ""), 401)
@@ -172,7 +173,7 @@ func commandDatabase(t *testing.T, dsn string, command string, args ...string) *
 }
 
 func TestBackupRestore(t *testing.T) {
-	f := setup(t, 25)
+	f := setup(t)
 	for _, tool := range []string{"pg_dump", "pg_restore"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Fatal("PostgreSQL integration requires " + tool)
@@ -212,15 +213,12 @@ func TestBackupRestore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	limiter, err := authn.NewLimiter(authn.LimitConfig{Account: 8, Source: 32, Keys: 128, Window: time.Minute})
-	if err != nil {
-		t.Fatal(err)
-	}
-	h := handlerFor(restored, passwords, limiter, f.baseURL)
+
+	h := handlerFor(restored, passwords, f.baseURL)
 	w = request(h, "GET", "/v2/Me", consumer, password, "")
 	status(t, w, 200)
 	doc := object(t, w)
-	if doc["id"] != id || doc[directory.TenantSchema].(map[string]any)["tenantId"] != org.Tenant.ID.String() {
+	if doc["id"] != id || doc[scim.TenantSchema].(map[string]any)["tenantId"] != org.Tenant.ID.String() {
 		t.Fatal("backup/restore changed stable identity")
 	}
 	status(t, request(h, "GET", "/v2/Me", operator, password, ""), 200)
@@ -248,7 +246,7 @@ func TestUpgradeFromInitialSchema(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc := directory.Service{Provisioner: store, Passwords: passwords}
+	svc := directory.Service{Repo: store, Passwords: passwords}
 	if err := svc.Bootstrap(ctx, func() (directory.NewAdmin, error) {
 		return directory.NewAdmin{UserName: operator, Password: password}, nil
 	}); err != nil {
@@ -277,15 +275,12 @@ func TestUpgradeFromInitialSchema(t *testing.T) {
 	if err != nil || operatorBefore != operatorAfter {
 		t.Fatal("upgrade changed platform identity or credential")
 	}
-	limiter, err := authn.NewLimiter(authn.LimitConfig{Account: 8, Source: 32, Keys: 128, Window: time.Minute})
-	if err != nil {
-		t.Fatal(err)
-	}
-	h := handlerFor(store, passwords, limiter, "https://identity.example/v2")
+
+	h := handlerFor(store, passwords, "https://identity.example/v2")
 	w := request(h, "GET", "/v2/Me", "admin@example.org", password, "")
 	status(t, w, 200)
 	doc := object(t, w)
-	if doc["id"] != ordinary.AdministratorID.String() || doc[directory.TenantSchema].(map[string]any)["tenantId"] != ordinary.Tenant.ID.String() {
+	if doc["id"] != ordinary.AdministratorID.String() || doc[scim.TenantSchema].(map[string]any)["tenantId"] != ordinary.Tenant.ID.String() {
 		t.Fatal("upgrade changed tenant identity")
 	}
 }
