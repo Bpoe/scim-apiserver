@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 
 	"github.com/Bpoe/scim-apiserver/internal/directory"
 	"github.com/google/uuid"
@@ -39,13 +40,6 @@ func (q queries) UserExists(ctx context.Context, tenant, id uuid.UUID) error {
 	return safe(q.db.QueryRow(ctx, "SELECT 1 FROM users WHERE tenant_id=$1 AND id=$2", tenant, id).Scan(&n))
 }
 
-func (q queries) UserAccess(ctx context.Context, tenant, id uuid.UUID) (directory.UserAccess, error) {
-	var out directory.UserAccess
-	err := q.db.QueryRow(ctx, "SELECT active,tenant_admin,platform_admin FROM users WHERE tenant_id=$1 AND id=$2", tenant, id).
-		Scan(&out.Active, &out.TenantAdmin, &out.PlatformAdmin)
-	return out, safe(err)
-}
-
 func (q queries) HasOtherActiveAdmin(ctx context.Context, tenant, user uuid.UUID) (bool, error) {
 	var present bool
 	err := q.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM users
@@ -72,10 +66,17 @@ func (q queries) InsertUser(ctx context.Context, u directory.User, hash *string)
 	return safe(err)
 }
 
-func (q queries) SaveUser(ctx context.Context, u directory.User, hash *string) error {
-	return affected(q.db.Exec(ctx, `UPDATE users SET domain_id=$3,canonical_username=$4,user_name=$4,active=$5,
+// SaveUser updates the target row if it still matches the editor's snapshot.
+func (q queries) SaveUser(ctx context.Context, u directory.User, hash *string) (directory.User, error) {
+	err := q.db.QueryRow(ctx, `UPDATE users SET domain_id=$3,canonical_username=$4,user_name=$4,active=$5,
 		password_hash=COALESCE($6,password_hash),external_id=$7,profile=$8,updated_at=statement_timestamp()
-		WHERE tenant_id=$1 AND id=$2`, u.TenantID, u.ID, u.DomainID, u.UserName, u.Active, hash, u.ExternalID, u.Profile))
+		WHERE tenant_id=$1 AND id=$2 AND xmin::text=$9
+		RETURNING xmin::text, updated_at`, u.TenantID, u.ID, u.DomainID, u.UserName, u.Active,
+		hash, u.ExternalID, u.Profile, u.Revision).Scan(&u.Revision, &u.Modified)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return directory.User{}, directory.ErrStale
+	}
+	return u, safe(err)
 }
 
 func (q queries) DeleteUser(ctx context.Context, tenant, id uuid.UUID) error {

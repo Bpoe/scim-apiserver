@@ -20,7 +20,7 @@ var (
 	ErrForbidden     = errors.New("operation is forbidden")
 	ErrState         = errors.New("operation conflicts with the current directory state")
 	ErrUninitialized = errors.New("system operator is uninitialized")
-	errChanged       = errors.New("directory snapshot changed")
+	ErrStale         = errors.New("directory snapshot changed")
 )
 
 const ordinary = "ordinary"
@@ -89,34 +89,6 @@ func authorized(p authn.Principal, required permission) bool {
 	}
 }
 
-// lockActor revalidates authority under the actor tenant's write lock.
-// Platform transactions lock their system tenant before any target tenant.
-func lockActor(ctx context.Context, tx Tx, p authn.Principal, need permission) error {
-	t, err := tx.LockTenant(ctx, p.TenantID)
-	if errors.Is(err, ErrNotFound) {
-		return ErrForbidden
-	}
-	if err != nil {
-		return err
-	}
-	if !t.Active {
-		return ErrForbidden
-	}
-	access, err := tx.UserAccess(ctx, p.TenantID, p.UserID)
-	if errors.Is(err, ErrNotFound) {
-		return ErrForbidden
-	}
-	if err != nil {
-		return err
-	}
-	p.TenantAdmin, p.PlatformAdmin = access.TenantAdmin, access.PlatformAdmin
-	if !access.Active || !authorized(p, need) ||
-		need == platformAdmin && t.Kind != system || need == tenantAdmin && t.Kind != ordinary {
-		return ErrForbidden
-	}
-	return nil
-}
-
 func event(p authn.Principal, tenant, target uuid.UUID, action, kind string) audit.Event {
 	return audit.Event{Actor: p.UserID, Tenant: tenant, Target: target, Action: action, TargetType: kind}
 }
@@ -143,18 +115,15 @@ func (s Service) Reject(ctx context.Context, p authn.Principal, action, kind str
 }
 
 func (s Service) mutate(ctx context.Context, p authn.Principal, need permission, e *audit.Event, fn func(Tx) error) error {
-	err := s.transaction(ctx, p, need, e, fn)
+	if !authorized(p, need) {
+		return s.failed(ctx, *e, ErrForbidden)
+	}
+	err := s.transaction(ctx, e, fn)
 	return s.failed(ctx, *e, err)
 }
 
-func (s Service) transaction(ctx context.Context, p authn.Principal, need permission, e *audit.Event, fn func(Tx) error) error {
-	if !authorized(p, need) {
-		return ErrForbidden
-	}
+func (s Service) transaction(ctx context.Context, e *audit.Event, fn func(Tx) error) error {
 	return s.Repo.Transact(ctx, func(tx Tx) error {
-		if err := lockActor(ctx, tx, p, need); err != nil {
-			return err
-		}
 		if err := fn(tx); err != nil {
 			return err
 		}

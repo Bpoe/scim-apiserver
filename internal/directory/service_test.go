@@ -15,15 +15,15 @@ import (
 type serviceFixture struct {
 	Repository
 	Tx
-	tenant         Tenant
-	users          map[uuid.UUID]User
-	group          Group
-	domain         uuid.UUID
-	locked         bool
-	inTx           bool
-	writes, hashes int
-	audit          []audit.Event
-	afterHash      func()
+	tenant                Tenant
+	users                 map[uuid.UUID]User
+	group                 Group
+	domain                uuid.UUID
+	locked                bool
+	inTx                  bool
+	writes, hashes, locks int
+	audit                 []audit.Event
+	afterHash             func()
 }
 
 func newFixture() (*serviceFixture, Service, authn.Principal, uuid.UUID) {
@@ -56,6 +56,7 @@ func (f *serviceFixture) LockTenant(_ context.Context, id uuid.UUID) (Tenant, er
 		return Tenant{}, ErrNotFound
 	}
 	f.locked = true
+	f.locks++
 	return f.tenant, nil
 }
 
@@ -71,11 +72,6 @@ func (f *serviceFixture) User(_ context.Context, tenant, id uuid.UUID) (User, er
 func (f *serviceFixture) UserExists(ctx context.Context, tenant, id uuid.UUID) error {
 	_, err := f.User(ctx, tenant, id)
 	return err
-}
-
-func (f *serviceFixture) UserAccess(ctx context.Context, tenant, id uuid.UUID) (UserAccess, error) {
-	u, err := f.User(ctx, tenant, id)
-	return UserAccess{Active: u.Active, TenantAdmin: u.TenantAdmin, PlatformAdmin: u.PlatformAdmin}, err
 }
 
 func (f *serviceFixture) HasOtherActiveAdmin(_ context.Context, tenant, id uuid.UUID) (bool, error) {
@@ -103,18 +99,28 @@ func (f *serviceFixture) LoginTaken(_ context.Context, login string, except uuid
 	return false, nil
 }
 
-func (f *serviceFixture) SaveUser(_ context.Context, u User, _ *string) error {
+func (f *serviceFixture) SaveUser(_ context.Context, u User, _ *string) (User, error) {
+	if !f.inTx || u.TenantID != f.tenant.ID {
+		return User{}, errors.New("write without scoped transaction")
+	}
+	current, exists := f.users[u.ID]
+	if !exists || current.Revision != u.Revision {
+		return User{}, ErrStale
+	}
+	f.writes++
+	u.Revision = strconv.Itoa(f.writes)
+	f.users[u.ID] = u
+	return u, nil
+}
+
+func (f *serviceFixture) InsertUser(_ context.Context, u User, _ *string) error {
 	if !f.inTx || !f.locked || u.TenantID != f.tenant.ID {
-		return errors.New("write without scoped transaction")
+		return errors.New("insert without scoped transaction")
 	}
 	f.writes++
 	u.Revision = strconv.Itoa(f.writes)
 	f.users[u.ID] = u
 	return nil
-}
-
-func (f *serviceFixture) InsertUser(ctx context.Context, u User, hash *string) error {
-	return f.SaveUser(ctx, u, hash)
 }
 
 func (f *serviceFixture) CountUsers(_ context.Context, tenant uuid.UUID, ids []uuid.UUID) (int, error) {
@@ -267,7 +273,7 @@ func TestDirectoryAuthorizesSelfAndProtectsAdministrator(t *testing.T) {
 	}
 }
 
-func TestDirectoryRetriesSnapshotAndRevalidatesMutation(t *testing.T) {
+func TestDirectoryRetriesSnapshotUsingRequestPrincipal(t *testing.T) {
 	f, s, admin, user := newFixture()
 	ctx := t.Context()
 	f.afterHash = func() {
@@ -295,7 +301,7 @@ func TestDirectoryRetriesSnapshotAndRevalidatesMutation(t *testing.T) {
 		f.users[admin.UserID] = u
 	}
 	_, err = s.ReplaceUser(ctx, admin, user, UserChange{UserName: out.UserName, Password: ptr("Another valid password")})
-	if !errors.Is(err, ErrForbidden) || f.writes != 1 {
-		t.Fatalf("revoked authority changed credentials: %v", err)
+	if err != nil || f.writes != 2 || f.locks != 0 {
+		t.Fatalf("password update did not use the request principal and target row: %v", err)
 	}
 }

@@ -93,8 +93,8 @@ type Repository interface {
 	Transact(context.Context, func(Tx) error) error
 }
 
-// Tx operates on one database transaction. The service decides which
-// tenant rows to lock and what needs to be checked before a change.
+// Tx operates on one database transaction. The service coordinates writes
+// that need to preserve a shared directory invariant.
 type Tx interface {
 	audit.Recorder
 	LockTenant(context.Context, uuid.UUID) (Tenant, error)
@@ -102,7 +102,6 @@ type Tx interface {
 	SystemTenant(context.Context) (Tenant, error)
 	User(context.Context, uuid.UUID, uuid.UUID) (User, error)
 	Group(context.Context, uuid.UUID, uuid.UUID) (Group, error)
-	UserAccess(context.Context, uuid.UUID, uuid.UUID) (UserAccess, error)
 	HasOtherActiveAdmin(context.Context, uuid.UUID, uuid.UUID) (bool, error)
 	DomainID(context.Context, uuid.UUID, string) (uuid.UUID, error)
 	DomainState(context.Context, uuid.UUID, uuid.UUID) (DomainState, error)
@@ -116,17 +115,13 @@ type Tx interface {
 	DeleteDomain(context.Context, uuid.UUID, uuid.UUID) error
 	InsertUser(context.Context, User, *string) error
 	InsertAdministrator(context.Context, User, string, string) error
-	SaveUser(context.Context, User, *string) error
+	SaveUser(context.Context, User, *string) (User, error)
 	DeleteUser(context.Context, uuid.UUID, uuid.UUID) error
 	SetTenantAdmin(context.Context, uuid.UUID, uuid.UUID, bool) error
 	ResetOperator(context.Context, uuid.UUID, uuid.UUID, string) error
 	InsertGroup(context.Context, Group) error
 	SaveGroup(context.Context, Group, bool) error
 	DeleteGroup(context.Context, uuid.UUID, uuid.UUID) error
-}
-
-type UserAccess struct {
-	Active, TenantAdmin, PlatformAdmin bool
 }
 
 type DomainState struct {

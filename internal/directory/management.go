@@ -185,17 +185,23 @@ func (s Service) SetTenantAdmin(ctx context.Context, p authn.Principal, id uuid.
 	}
 	e := event(p, p.TenantID, uuid.Nil, action, "User")
 	return s.mutate(ctx, p, tenantAdmin, &e, func(tx Tx) error {
-		user, err := tx.User(ctx, p.TenantID, id)
-		if err != nil {
-			return err
-		}
-		e.Target = id
 		if !grant {
+			if _, err := tx.LockTenant(ctx, p.TenantID); err != nil {
+				return err
+			}
+			user, err := tx.User(ctx, p.TenantID, id)
+			if err != nil {
+				return err
+			}
 			if err := protectAdmin(ctx, tx, user); err != nil {
 				return err
 			}
 		}
-		return tx.SetTenantAdmin(ctx, p.TenantID, id, grant)
+		if err := tx.SetTenantAdmin(ctx, p.TenantID, id, grant); err != nil {
+			return err
+		}
+		e.Target = id
+		return nil
 	})
 }
 
@@ -341,9 +347,6 @@ func (s Service) RecoverOperator(ctx context.Context, input NewAdmin) error {
 		}
 		t, err := tx.SystemTenant(ctx)
 		if err != nil {
-			return err
-		}
-		if _, err := tx.LockTenant(ctx, t.ID); err != nil {
 			return err
 		}
 		id, err := tx.OperatorID(ctx, t.ID, login)

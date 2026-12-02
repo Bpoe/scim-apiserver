@@ -71,7 +71,10 @@ func (s Service) CreateGroup(ctx context.Context, p authn.Principal, change Grou
 		return Group{}, s.failed(ctx, e, err)
 	}
 	var result Group
-	err = s.mutate(ctx, p, tenantAdmin, &e, func(tx Tx) error {
+	err = s.transaction(ctx, &e, func(tx Tx) error {
+		if _, err := lockOrdinary(ctx, tx, p.TenantID); err != nil {
+			return err
+		}
 		if err := validateMembers(ctx, tx, p.TenantID, next.Members); err != nil {
 			return err
 		}
@@ -84,7 +87,7 @@ func (s Service) CreateGroup(ctx context.Context, p authn.Principal, change Grou
 		}
 		return err
 	})
-	return result, err
+	return result, s.failed(ctx, e, err)
 }
 
 type GroupEditor func(Group, func(GroupChange) error) error
@@ -133,13 +136,16 @@ func (s Service) EditGroup(ctx context.Context, p authn.Principal, id uuid.UUID,
 			ids = append(ids, member)
 		}
 		var result Group
-		err = s.transaction(ctx, p, tenantAdmin, &e, func(tx Tx) error {
+		err = s.transaction(ctx, &e, func(tx Tx) error {
+			if _, err := tx.LockTenant(ctx, p.TenantID); err != nil {
+				return err
+			}
 			current, err := tx.Group(ctx, p.TenantID, id)
 			if err != nil {
 				return err
 			}
 			if !reflect.DeepEqual(current, before) {
-				return errChanged
+				return ErrStale
 			}
 			if err := validateMembers(ctx, tx, p.TenantID, ids); err != nil {
 				return err
@@ -154,7 +160,7 @@ func (s Service) EditGroup(ctx context.Context, p authn.Principal, id uuid.UUID,
 			result, err = tx.Group(ctx, p.TenantID, id)
 			return err
 		})
-		if errors.Is(err, errChanged) {
+		if errors.Is(err, ErrStale) {
 			continue
 		}
 		return result, s.failed(ctx, e, err)
@@ -168,5 +174,11 @@ func (s Service) DeleteGroup(ctx context.Context, p authn.Principal, id uuid.UUI
 		return s.failed(ctx, e, err)
 	}
 	e.Target = id
-	return s.mutate(ctx, p, tenantAdmin, &e, func(tx Tx) error { return tx.DeleteGroup(ctx, p.TenantID, id) })
+	err := s.transaction(ctx, &e, func(tx Tx) error {
+		if _, err := tx.LockTenant(ctx, p.TenantID); err != nil {
+			return err
+		}
+		return tx.DeleteGroup(ctx, p.TenantID, id)
+	})
+	return s.failed(ctx, e, err)
 }

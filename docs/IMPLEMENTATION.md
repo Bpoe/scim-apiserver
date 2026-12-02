@@ -16,7 +16,7 @@ Verified with the race detector against PostgreSQL, plus build and vet.
 - The stable tenant extension URI is `https://github.com/Bpoe/scim-apiserver/scim/schemas/extension/tenant/1.0/User`. The server generates its value from the stored tenant ID. Discovery URL-encodes schema IDs when placing them in a path segment.
 - The User schema drives validation, attribute selection and filter-path resolution. Create and replace ignore supplied read-only attributes. Dedicated role flags never enter SCIM documents. A self-replacement preserves omitted administrator-managed attributes.
 - Usernames are returned in canonical form. Inactive users can be provisioned without a credential and need one before activation.
-- Filters use a bounded parser and parameterized PostgreSQL expressions. A list reads its count and page from one transaction snapshot and orders by UUID. User writes serialize on the owning tenant row, which also protects the final active administrator.
+- Filters use a bounded parser and parameterized PostgreSQL expressions. A list reads its count and page from one transaction snapshot and orders by UUID. User profile and password updates use the target row revision. Tenant-level coordination protects the final active administrator.
 
 ## M3 — Groups, authorization and administration
 
@@ -24,7 +24,7 @@ Verified with the race detector against PostgreSQL, plus build and vet.
 
 - Group references are generated from scoped member IDs and the configured base URL. Membership changes and derived timestamps are transactional. No request is made to a submitted reference.
 - Root search paginates Users and Groups from the same tenant snapshot. Resource-specific schema qualifiers disambiguate shared attribute names.
-- Role changes, user deletion or deactivation, domain changes and group writes serialize on the tenant row. The concurrency test combines a role revocation with user deactivation and verifies that one active administrator remains.
+- Administrator revocation and deactivation, user deletion, domain changes, and group writes coordinate on the tenant row. The concurrency test combines a role revocation with user deactivation and verifies that one active administrator remains.
 - Ordinary tenant deletion requires suspension. Audit events store server-generated request IDs, action names, outcomes and directory IDs and survive directory deletion.
 
 ## M4 — Operational hardening and release verification
@@ -52,7 +52,8 @@ See [operations](OPERATIONS.md) for verification commands and [API examples](API
 ## Code review refinements
 
 - The directory service now owns lifecycle policy, application authorization, mutation transactions, credential preparation, and audit outcomes. HTTP adapters serialize typed results. PostgreSQL returns typed entities and evaluates scoped filters without SCIM schema URIs or public URLs. Migrations and the database schema are unchanged.
-- User and Group edits build candidates outside the transaction. The service validates each operation, hashes only the final supplied password, and compares the persisted snapshot under the tenant lock. A changed snapshot triggers bounded replay. Mutations recheck the actor's role and active status in the same transaction as the write. A PostgreSQL regression paused password preparation while a second administrator revoked the actor's role and verified that the credential change failed.
+- User and Group edits build candidates outside the transaction. The service validates each operation and hashes only the final supplied password. A User update checks the target row revision in its update statement. A changed revision triggers bounded replay. Password and profile edits take no tenant lock. Shared invariants retain transaction locks for operations such as membership changes and administrator removal.
+- Authorization uses the principal established at the start of each request. PostgreSQL regressions verified that a password update succeeds while another transaction holds the tenant row lock, an in-flight request can finish after an administrator is revoked, and a fresh request sees the revocation.
 - A User profile is limited to 64 KiB serialized, 4,096 UTF-8 bytes per profile string or external ID, and 100 values per writable profile collection. Groups support up to 10,000 distinct members. POST, PUT and every PATCH candidate share the same limits. SQL value paths use real collection elements and preserve scalar null and presence semantics.
 - The default listener uses HTTP. Native HTTPS is enabled by a certificate and key. Production deployments supply TLS and rate limiting at the boundary. The service retains bounded Argon2id admission, request sizes, and connection and statement timeouts.
 - Domain unit tests run without HTTP or PostgreSQL. The PostgreSQL suite covers collection filters, atomic PATCH, tenant isolation, concurrent authorization and last-administrator protection. The independent protocol harness runs with both Compose listener modes. GitHub Actions runs formatting, build, vet, race-enabled tests with a required database, vulnerability scanning, and the container build and protocol checks.

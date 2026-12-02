@@ -2,8 +2,8 @@ package integration
 
 import (
 	"context"
-	"errors"
 	"fmt"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -152,7 +152,7 @@ func (w waitingPasswordPolicy) Hash(ctx context.Context, raw string) (string, er
 	}
 }
 
-func TestPrivilegeRevocationWhilePasswordIsPrepared(t *testing.T) {
+func TestPrivilegeRevocationAffectsNewRequests(t *testing.T) {
 	f := setup(t)
 	f.tenant(t, "example.org")
 	admin := "admin@example.org"
@@ -186,7 +186,9 @@ func TestPrivilegeRevocationWhilePasswordIsPrepared(t *testing.T) {
 	newPassword := "New password after revocation"
 	result := make(chan error, 1)
 	go func() {
-		_, err := service.ReplaceUser(ctx, first.Principal, id, directory.UserChange{UserName: employee, Password: &newPassword})
+		_, err := service.EditUser(ctx, first.Principal, id, func(before directory.User, emit func(directory.UserChange) error) error {
+			return emit(directory.UserChange{UserName: before.UserName, Profile: before.Profile, Password: &newPassword})
+		})
 		result <- err
 	}()
 	select {
@@ -199,10 +201,41 @@ func TestPrivilegeRevocationWhilePasswordIsPrepared(t *testing.T) {
 	if err := service.SetTenantAdmin(ctx, other.Principal, first.Principal.UserID, false); err != nil {
 		t.Fatalf("revocation could not complete while credential work was paused: %v", err)
 	}
+	path := "/v2/Users/" + id.String()
+	status(t, f.call("PATCH", path, admin, password, patch(replace("password", newPassword))), 403)
+	status(t, f.call("PATCH", path, second, password, patch(replace("displayName", "Concurrent edit"))), 200)
 	close(policy.resume)
-	if err := <-result; !errors.Is(err, directory.ErrForbidden) {
-		t.Fatalf("stale privileged mutation = %v", err)
+	if err := <-result; err != nil {
+		t.Fatalf("in-flight reset failed: %v", err)
 	}
-	status(t, f.call("GET", "/v2/Me", employee, newPassword, ""), 401)
-	status(t, f.call("GET", "/v2/Me", employee, password, ""), 200)
+	w = f.call("GET", "/v2/Me", employee, newPassword, "")
+	status(t, w, 200)
+	if object(t, w)["displayName"] != "Concurrent edit" {
+		t.Fatal("password reset overwrote a concurrent profile edit")
+	}
+	status(t, f.call("GET", "/v2/Me", employee, password, ""), 401)
+}
+
+func TestPasswordUpdateDoesNotWaitForTenantLock(t *testing.T) {
+	f := setup(t)
+	tenant := f.tenant(t, "example.org")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	tx, err := f.db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background())
+	if _, err := tx.Exec(ctx, "SELECT id FROM tenants WHERE id=$1 FOR UPDATE", tenant.Tenant.ID); err != nil {
+		t.Fatal(err)
+	}
+	login := "admin@example.org"
+	newPassword := "New password during tenant lock"
+	r := httptest.NewRequest("PATCH", "/v2/Me", strings.NewReader(patch(replace("password", newPassword)))).WithContext(ctx)
+	r.SetBasicAuth(login, password)
+	r.Header.Set("Content-Type", "application/scim+json")
+	w := httptest.NewRecorder()
+	f.handler.ServeHTTP(w, r)
+	status(t, w, 200)
+	status(t, f.call("GET", "/v2/Me", login, newPassword, ""), 200)
 }

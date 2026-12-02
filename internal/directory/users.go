@@ -55,7 +55,10 @@ func (s Service) CreateUser(ctx context.Context, p authn.Principal, change UserC
 	if err != nil {
 		return result, s.failed(ctx, e, err)
 	}
-	err = s.mutate(ctx, p, tenantAdmin, &e, func(tx Tx) error {
+	err = s.transaction(ctx, &e, func(tx Tx) error {
+		if _, err := lockOrdinary(ctx, tx, p.TenantID); err != nil {
+			return err
+		}
 		id, err := ownedDomain(ctx, tx, p.TenantID, domain)
 		if err != nil {
 			return err
@@ -70,7 +73,7 @@ func (s Service) CreateUser(ctx context.Context, p authn.Principal, change UserC
 		}
 		return err
 	})
-	return result, err
+	return result, s.failed(ctx, e, err)
 }
 
 type UserEditor func(User, func(UserChange) error) error
@@ -90,10 +93,7 @@ type userCheck struct {
 // snapshot causes the editor to be replayed, so editors must be side-effect free.
 func (s Service) EditUser(ctx context.Context, p authn.Principal, id uuid.UUID, edit UserEditor) (User, error) {
 	e := event(p, p.TenantID, uuid.Nil, "user.update", "User")
-	need := tenantAdmin
-	if p.UserID == id && !authorized(p, tenantAdmin) {
-		need = self
-	}
+	selfEdit := !authorized(p, tenantAdmin)
 	var hashedInput, hash *string
 	for range 4 {
 		before, err := s.User(ctx, p, id)
@@ -112,7 +112,7 @@ func (s Service) EditUser(ctx context.Context, p authn.Principal, id uuid.UUID, 
 			if validationErr != nil {
 				return validationErr
 			}
-			if need == self {
+			if selfEdit {
 				if validationErr = authorizeSelf(next, &change); validationErr != nil {
 					return validationErr
 				}
@@ -122,8 +122,12 @@ func (s Service) EditUser(ctx context.Context, p authn.Principal, id uuid.UUID, 
 				validationErr = err
 				return err
 			}
-			if next.UserName != candidate.UserName || next.Active && !candidate.Active {
-				checks = append(checks, userCheck{candidate.UserName, domain, next.Active && !candidate.Active})
+			check := userCheck{deactivate: next.Active && !candidate.Active && (before.TenantAdmin || before.PlatformAdmin)}
+			if next.UserName != candidate.UserName {
+				check.login, check.domain = candidate.UserName, domain
+			}
+			if check.deactivate || check.login != "" {
+				checks = append(checks, check)
 			}
 			if change.Password != nil {
 				raw := *change.Password
@@ -146,15 +150,31 @@ func (s Service) EditUser(ctx context.Context, p authn.Principal, id uuid.UUID, 
 			hashedInput = password
 		}
 		var result User
-		err = s.transaction(ctx, p, need, &e, func(tx Tx) error {
-			current, err := tx.User(ctx, p.TenantID, id)
-			if err != nil {
-				return err
-			}
-			if !reflect.DeepEqual(current, before) {
-				return errChanged
+		err = s.transaction(ctx, &e, func(tx Tx) error {
+			if len(checks) > 0 {
+				// Renames and administrator deactivation depend on other rows.
+				if _, err := tx.LockTenant(ctx, p.TenantID); err != nil {
+					return err
+				}
+				current, err := tx.User(ctx, p.TenantID, id)
+				if err != nil {
+					return err
+				}
+				if current.Revision != before.Revision {
+					return ErrStale
+				}
 			}
 			for _, check := range checks {
+				if check.deactivate {
+					prior := before
+					prior.Active = true
+					if err := protectAdmin(ctx, tx, prior); err != nil {
+						return err
+					}
+				}
+				if check.login == "" {
+					continue
+				}
 				domainID, err := ownedDomain(ctx, tx, p.TenantID, check.domain)
 				if err != nil {
 					return err
@@ -166,28 +186,19 @@ func (s Service) EditUser(ctx context.Context, p authn.Principal, id uuid.UUID, 
 				if taken {
 					return ErrConflict
 				}
-				if check.deactivate {
-					prior := current
-					prior.Active = true
-					if err := protectAdmin(ctx, tx, prior); err != nil {
-						return err
-					}
-				}
 				if check.login == next.UserName {
 					next.DomainID = domainID
 				}
 			}
-			if hash == nil && reflect.DeepEqual(current, next) {
-				result = current
+			if hash == nil && reflect.DeepEqual(before, next) {
+				result = before
 				return nil
 			}
-			if err := tx.SaveUser(ctx, next, hash); err != nil {
-				return err
-			}
-			result, err = tx.User(ctx, p.TenantID, id)
+			var err error
+			result, err = tx.SaveUser(ctx, next, hash)
 			return err
 		})
-		if errors.Is(err, errChanged) {
+		if errors.Is(err, ErrStale) {
 			continue
 		}
 		return result, s.failed(ctx, e, err)
@@ -207,6 +218,9 @@ func (s Service) DeleteUser(ctx context.Context, p authn.Principal, id uuid.UUID
 		return s.failed(ctx, e, ErrForbidden)
 	}
 	return s.mutate(ctx, p, tenantAdmin, &e, func(tx Tx) error {
+		if _, err := tx.LockTenant(ctx, p.TenantID); err != nil {
+			return err
+		}
 		u, err := tx.User(ctx, p.TenantID, id)
 		if err != nil {
 			return err
