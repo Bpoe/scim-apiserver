@@ -1,0 +1,71 @@
+services:
+  db:
+    image: postgres:17
+    command:
+      - postgres
+      - -c
+      - log_error_verbosity=terse
+      - -c
+      - log_parameter_max_length_on_error=0
+      - -c
+      - log_min_error_statement=panic
+      - -c
+      - log_statement=none
+      - -c
+      - log_min_duration_statement=-1
+    environment:
+      POSTGRES_DB: scim
+      POSTGRES_USER: scim_owner
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres-password
+    volumes:
+      - database:/var/lib/postgresql/data
+      - ./deploy/postgres-init.sh:/docker-entrypoint-initdb.d/010-scim.sh:ro
+    secrets:
+      - postgres-password
+      - migration-password
+      - runtime-password
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U scim_owner -d scim"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+  scim-apiserver:
+    image: scim-apiserver:local
+    build: .
+    environment:
+      SCIM_DATABASE_URL_FILE: /run/secrets/runtime-db
+      SCIM_PUBLIC_BASE_URL: ${SCIM_PUBLIC_BASE_URL:-https://localhost:8443/v2}
+      SCIM_TLS_CERT_FILE: /run/secrets/tls-cert
+      SCIM_TLS_KEY_FILE: /run/secrets/tls-key
+    depends_on:
+      db:
+        condition: service_healthy
+    secrets:
+      - runtime-db
+      - tls-cert
+      - tls-key
+    ports:
+      - "127.0.0.1:${SCIM_HOST_PORT:-8443}:8443"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "/scim-apiserver", "ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+secrets:
+  postgres-password:
+    file: ${SCIM_LOCAL_DIR:-./local}/postgres-password
+  migration-password:
+    file: ${SCIM_LOCAL_DIR:-./local}/migration-password
+  runtime-password:
+    file: ${SCIM_LOCAL_DIR:-./local}/runtime-password
+  runtime-db:
+    file: ${SCIM_LOCAL_DIR:-./local}/runtime-db
+  tls-cert:
+    file: ${SCIM_LOCAL_DIR:-./local}/tls.crt
+  tls-key:
+    file: ${SCIM_LOCAL_DIR:-./local}/tls.key
+volumes:
+  database:
