@@ -9,7 +9,7 @@ import (
 
 // directoryFilter translates wire attribute paths to typed directory fields.
 // Constants and URL prefixes are resolved before the query reaches persistence.
-func (h Handler) directoryFilter(f *filterExpr, s schema) *directory.Filter {
+func (h handler) directoryFilter(f *filterExpr, s schema) *directory.Filter {
 	switch f.Op {
 	case "and", "or":
 		return &directory.Filter{Op: f.Op, Left: h.directoryFilter(f.Left, s), Right: h.directoryFilter(f.Right, s)}

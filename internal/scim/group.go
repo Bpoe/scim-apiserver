@@ -11,7 +11,7 @@ import (
 	"github.com/google/uuid"
 )
 
-func (h Handler) groupDocument(g directory.Group) document {
+func (h handler) groupDocument(g directory.Group) document {
 	out := document{"schemas": []string{GroupSchema}, "id": g.ID.String(), "displayName": g.DisplayName,
 		"meta": metadata("Group", h.BaseURL+"/Groups/"+g.ID.String(), g.Created, g.Modified)}
 	if g.ExternalID != nil {
@@ -53,22 +53,8 @@ func groupChange(doc document) (directory.GroupChange, error) {
 	return change, nil
 }
 
-func (h Handler) groups(w http.ResponseWriter, r *http.Request, id string) {
-	switch id {
-	case ".search":
-		h.searchResources(w, r, groupSchema, true)
-		return
-	case "":
-		switch r.Method {
-		case http.MethodGet:
-			h.searchResources(w, r, groupSchema, false)
-		case http.MethodPost:
-			h.createGroup(w, r)
-		default:
-			httpapi.Allow(w, r, "GET, POST")
-		}
-		return
-	}
+func (h handler) group(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
 	group, err := uuid.Parse(id)
 	if err != nil || len(id) != 36 || group == uuid.Nil {
 		writeError(w, directory.ErrNotFound)
@@ -110,7 +96,7 @@ func (h Handler) groups(w http.ResponseWriter, r *http.Request, id string) {
 	}
 }
 
-func (h Handler) createGroup(w http.ResponseWriter, r *http.Request) {
+func (h handler) createGroup(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	p := authn.FromContext(ctx)
 	fail := func(err error) { writeError(w, h.Directory.Reject(ctx, p, "group.create", "Group", err)) }
@@ -146,7 +132,7 @@ func (h Handler) createGroup(w http.ResponseWriter, r *http.Request) {
 	respond(w, h.groupDocument(g), groupSchema, params, http.StatusCreated)
 }
 
-func (h Handler) updateGroup(w http.ResponseWriter, r *http.Request, id uuid.UUID) {
+func (h handler) updateGroup(w http.ResponseWriter, r *http.Request, id uuid.UUID) {
 	ctx := r.Context()
 	p := authn.FromContext(ctx)
 	var params projection

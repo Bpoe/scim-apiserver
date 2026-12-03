@@ -138,7 +138,7 @@ func listParameters(w http.ResponseWriter, r *http.Request) (searchRequest, erro
 	return out, nil
 }
 
-func (h Handler) searchFilter(s schema, params searchRequest) (directory.Query, error) {
+func (h handler) searchFilter(s schema, params searchRequest) (directory.Query, error) {
 	q := directory.Query{Users: s.id != GroupSchema, Groups: s.id != UserSchema, Start: params.start, Count: params.count}
 	if !params.hasFilter {
 		return q, nil

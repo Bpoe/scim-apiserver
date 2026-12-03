@@ -13,7 +13,7 @@ func discoveryMeta(kind, loc string) document {
 	return document{"resourceType": kind, "location": loc}
 }
 
-func (h Handler) providerConfig() document {
+func (h handler) providerConfig() document {
 	return document{
 		"schemas":        []string{core + "ServiceProviderConfig"},
 		"meta":           discoveryMeta("ServiceProviderConfig", h.BaseURL+"/ServiceProviderConfig"),
@@ -30,7 +30,7 @@ func (h Handler) providerConfig() document {
 	}
 }
 
-func (h Handler) resourceType(s schema) document {
+func (h handler) resourceType(s schema) document {
 	doc := document{
 		"schemas": []string{core + "ResourceType"}, "id": s.name, "name": s.name, "description": s.name,
 		"endpoint": "/" + s.name + "s", "schema": s.id,
@@ -42,7 +42,7 @@ func (h Handler) resourceType(s schema) document {
 	return doc
 }
 
-func (h Handler) schemaDocument(s schema) document {
+func (h handler) schemaDocument(s schema) document {
 	attrs := make([]attribute, 0, len(s.attrs))
 	for _, a := range s.attrs {
 		if a.Name != s.extension {
@@ -55,7 +55,7 @@ func (h Handler) schemaDocument(s schema) document {
 	}
 }
 
-func (h Handler) discovery(w http.ResponseWriter, r *http.Request, resource, id string) {
+func (h handler) discovery(w http.ResponseWriter, r *http.Request, resource, id string) {
 	if r.Method != http.MethodGet {
 		httpapi.Allow(w, r, "GET")
 		return

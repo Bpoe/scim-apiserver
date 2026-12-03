@@ -4,7 +4,6 @@ package admin
 import (
 	"errors"
 	"net/http"
-	"strings"
 
 	"github.com/Bpoe/scim-apiserver/internal/authn"
 	"github.com/Bpoe/scim-apiserver/internal/directory"
@@ -12,94 +11,40 @@ import (
 	"github.com/google/uuid"
 )
 
-type Handler struct {
+type handler struct {
 	Directory directory.Service
 }
 
-func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	p := authn.FromContext(r.Context())
-	path, ok := strings.CutPrefix(r.URL.EscapedPath(), "/admin/v1/")
-	if !ok {
-		writeError(w, r, directory.ErrNotFound)
-		return
-	}
-	parts := strings.Split(path, "/")
-	method := r.Method
-	var action, kind, methods string
-	var tenant, target uuid.UUID
-	var parseErr error
-	explicit := parts[0] == "tenants"
-	switch {
-	case path == "tenants":
-		methods = "GET, POST"
-		action, kind = "tenant.list", "Tenant"
-		if method == http.MethodPost {
-			action = "tenant.create"
-		}
-	case explicit && len(parts) == 2:
-		methods = "GET, PATCH, DELETE"
-		action, kind = "tenant.read", "Tenant"
-		if method == http.MethodPatch {
-			action = "tenant.update"
-		}
-		if method == http.MethodDelete {
-			action = "tenant.delete"
-		}
-		tenant, parseErr = parseID(parts[1])
-		target = tenant
-	case explicit && (len(parts) == 3 || len(parts) == 4) && parts[2] == "domains":
-		action, kind = "domain.list", "Domain"
-		tenant, parseErr = parseID(parts[1])
-		if len(parts) == 3 {
-			methods = "GET, POST"
-			if method == http.MethodPost {
-				action = "domain.assign"
-			}
-		} else {
-			methods, action = "DELETE", "domain.remove"
-			if parseErr == nil {
-				target, parseErr = parseID(parts[3])
-			}
-		}
-	case explicit && len(parts) == 3 && parts[2] == "recovery-admins":
-		methods, action, kind = "POST", "tenant.recovery", "User"
-		tenant, parseErr = parseID(parts[1])
-	case path == "domains":
-		methods, action, kind = "GET", "domain.list", "Domain"
-		tenant = p.TenantID
-	case path == "tenant-admins":
-		methods, action, kind = "GET", "role.list", "User"
-		tenant = p.TenantID
-	case len(parts) == 2 && parts[0] == "tenant-admins":
-		methods, action, kind = "PUT, DELETE", "role.grant", "User"
-		if method == http.MethodDelete {
-			action = "role.revoke"
-		}
-		tenant = p.TenantID
-		target, parseErr = parseID(parts[1])
-	default:
-		writeError(w, r, directory.ErrNotFound)
-		return
-	}
-	if !strings.Contains(", "+methods+", ", ", "+method+", ") {
-		httpapi.Allow(w, r, methods)
-		return
-	}
+func (h handler) serve(w http.ResponseWriter, r *http.Request, platform bool, action, kind string) {
 	ctx := r.Context()
+	p := authn.FromContext(ctx)
 	fail := func(err error) { writeError(w, r, h.Directory.Reject(ctx, p, action, kind, err)) }
-	var accessErr error
-	if explicit {
-		accessErr = h.Directory.RequirePlatformAdmin(p)
-	} else {
-		accessErr = h.Directory.RequireTenantAdmin(p)
+	authorize := h.Directory.RequireTenantAdmin
+	if platform {
+		authorize = h.Directory.RequirePlatformAdmin
 	}
-	if accessErr != nil {
-		fail(accessErr)
+	if err := authorize(p); err != nil {
+		fail(err)
 		return
 	}
-	if parseErr != nil {
-		fail(parseErr)
-		return
+
+	tenant := p.TenantID
+	if raw := r.PathValue("tenant"); raw != "" {
+		id, err := parseID(raw)
+		if err != nil {
+			fail(err)
+			return
+		}
+		tenant = id
+	}
+	var target uuid.UUID
+	if raw := r.PathValue("target"); raw != "" {
+		id, err := parseID(raw)
+		if err != nil {
+			fail(err)
+			return
+		}
+		target = id
 	}
 
 	var result any
@@ -144,7 +89,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusNoContent
 	case "domain.list":
 		var data []directory.Domain
-		if explicit {
+		if platform {
 			data, err = h.Directory.PlatformDomains(ctx, p, tenant)
 		} else {
 			data, err = h.Directory.TenantDomains(ctx, p)
@@ -180,7 +125,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ids, err = h.Directory.ListTenantAdmins(ctx, p)
 		result = map[string]any{"tenantAdmins": ids}
 	case "role.grant", "role.revoke":
-		err = h.Directory.SetTenantAdmin(ctx, p, target, method == http.MethodPut)
+		err = h.Directory.SetTenantAdmin(ctx, p, target, action == "role.grant")
 		status = http.StatusNoContent
 	}
 	if err != nil {

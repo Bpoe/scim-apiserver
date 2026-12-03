@@ -441,6 +441,7 @@ cmd/scim-apiserver/        server entry point
 internal/authn/            Basic parsing, password verification, principal
 internal/scim/             HTTP handlers, SCIM schemas, filter/PATCH semantics
 internal/admin/            non-SCIM handlers
+internal/server/           production HTTP handler and middleware assembly
 internal/directory/        directory operations, authorization, transactions
 internal/store/postgres/   migrations and repositories
 internal/audit/            audit logging
@@ -451,6 +452,8 @@ docs/
 ```
 
 Use idiomatic Go, context-aware database calls, small interfaces at real boundaries, testable services, and no speculative provider framework. Prefer the standard library for HTTP and JSON and well-maintained dependencies for PostgreSQL, UUIDs, PRECIS and Argon2id. Pin dependencies through the module files. No special framework is required.
+
+SCIM and administrative route registrations use `net/http.ServeMux`. The adapters define accepted methods and return protocol-specific JSON for unsupported routes and methods. Production and PostgreSQL integration tests use the same HTTP handler assembly. The process binds its listener before reporting startup and drains in-flight requests on shutdown.
 
 ## 12. Implementation milestones and acceptance criteria
 

@@ -4,17 +4,17 @@ package integration
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
 
-	"github.com/Bpoe/scim-apiserver/internal/admin"
 	"github.com/Bpoe/scim-apiserver/internal/authn"
 	"github.com/Bpoe/scim-apiserver/internal/directory"
 	"github.com/Bpoe/scim-apiserver/internal/httpapi"
-	"github.com/Bpoe/scim-apiserver/internal/scim"
+	"github.com/Bpoe/scim-apiserver/internal/server"
 	"github.com/Bpoe/scim-apiserver/internal/store/postgres"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -87,10 +87,10 @@ func database(t *testing.T) (*postgres.Store, *pgx.Conn, string) {
 
 func setup(t *testing.T) fixture {
 	t.Helper()
-	return setupBase(t, "https://identity.example/v2")
+	return setupBase(t, "https://identity.example/v2", slog.New(slog.DiscardHandler))
 }
 
-func setupBase(t *testing.T, base string) fixture {
+func setupBase(t *testing.T, base string, log *slog.Logger) fixture {
 	t.Helper()
 	store, db, dsn := database(t)
 	ctx := context.Background()
@@ -125,22 +125,13 @@ func setupBase(t *testing.T, base string) fixture {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	return fixture{store: store, db: db, handler: handlerFor(store, passwords, base), baseURL: base, dsn: dsn}
+	return fixture{store: store, db: db, handler: handlerFor(store, passwords, base, log), baseURL: base, dsn: dsn}
 }
 
-func handlerFor(store *postgres.Store, passwords *authn.Passwords, base string) http.Handler {
-	m := authn.Middleware{Store: store, Passwords: passwords, Audit: store, Error: httpapi.Error}
+func handlerFor(store *postgres.Store, passwords *authn.Passwords, base string, log *slog.Logger) http.Handler {
+	authentication := authn.Middleware{Store: store, Passwords: passwords, Audit: store}
 	service := directory.Service{Repo: store, Passwords: passwords}
-	adminAPI := admin.Handler{Directory: service}
-	scimAPI := scim.Handler{Directory: service, BaseURL: base}
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if httpapi.IsSCIM(r) {
-			scimAPI.ServeHTTP(w, r)
-			return
-		}
-		adminAPI.ServeHTTP(w, r)
-	})
-	return httpapi.Request(m.Wrap(handler))
+	return server.NewHandler(service, base, authentication, &httpapi.Observer{Log: log})
 }
 
 func request(handler http.Handler, method, path, user, pass, body string) *httptest.ResponseRecorder {

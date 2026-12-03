@@ -8,7 +8,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"github.com/Bpoe/scim-apiserver/internal/scim"
 	"io"
 	"log/slog"
 	"net/http"
@@ -24,6 +23,7 @@ import (
 	"github.com/Bpoe/scim-apiserver/internal/authn"
 	"github.com/Bpoe/scim-apiserver/internal/directory"
 	"github.com/Bpoe/scim-apiserver/internal/httpapi"
+	"github.com/Bpoe/scim-apiserver/internal/scim"
 	"github.com/Bpoe/scim-apiserver/migrations"
 	"github.com/jackc/pgx/v5"
 )
@@ -32,13 +32,13 @@ func TestHTTPSAndIngress(t *testing.T) {
 	for _, prefix := range []string{"", "/scim"} {
 		t.Run("prefix="+prefix, func(t *testing.T) {
 			base := "https://public.example" + prefix + "/v2"
-			f := setupBase(t, base)
 			var log bytes.Buffer
-			observer := &httpapi.Observer{Log: slog.New(slog.NewJSONHandler(&log, nil))}
-			backend := httptest.NewTLSServer(httpapi.Request(observer.Wrap(f.handler)))
-			if prefix != "" {
-				backend.Close()
-				backend = httptest.NewServer(httpapi.Request(observer.Wrap(f.handler)))
+			f := setupBase(t, base, slog.New(slog.NewJSONHandler(&log, nil)))
+			backend := httptest.NewUnstartedServer(f.handler)
+			if prefix == "" {
+				backend.StartTLS()
+			} else {
+				backend.Start()
 			}
 			defer backend.Close()
 			target, _ := url.Parse(backend.URL)
@@ -103,6 +103,7 @@ func TestHTTPSAndIngress(t *testing.T) {
 				t.Fatal("incorrect User.groups reference")
 			}
 			call("GET", "/v2/Me", "", "", "", 401)
+			requestID := w.Header.Get("X-Request-ID")
 			if w.Header.Get("WWW-Authenticate") != authn.Challenge {
 				t.Fatal("challenge missing over TLS")
 			}
@@ -120,8 +121,9 @@ func TestHTTPSAndIngress(t *testing.T) {
 					t.Fatal("request logs contained sensitive data")
 				}
 			}
-			if !strings.Contains(log.String(), "request_id") || !strings.Contains(log.String(), "latency_ms") {
-				t.Fatal("missing request instrumentation")
+			if requestID == "" || !strings.Contains(log.String(), `"request_id":"`+requestID+`"`) ||
+				!strings.Contains(log.String(), `"latency_ms":`) {
+				t.Fatal("request log did not contain the response request ID and latency")
 			}
 		})
 	}
@@ -214,7 +216,7 @@ func TestBackupRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	h := handlerFor(restored, passwords, f.baseURL)
+	h := handlerFor(restored, passwords, f.baseURL, slog.New(slog.DiscardHandler))
 	w = request(h, "GET", "/v2/Me", consumer, password, "")
 	status(t, w, 200)
 	doc := object(t, w)
@@ -276,7 +278,7 @@ func TestUpgradeFromInitialSchema(t *testing.T) {
 		t.Fatal("upgrade changed platform identity or credential")
 	}
 
-	h := handlerFor(store, passwords, "https://identity.example/v2")
+	h := handlerFor(store, passwords, "https://identity.example/v2", slog.New(slog.DiscardHandler))
 	w := request(h, "GET", "/v2/Me", "admin@example.org", password, "")
 	status(t, w, 200)
 	doc := object(t, w)

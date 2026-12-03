@@ -6,31 +6,33 @@ import (
 	"io"
 	stdlog "log"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
-	"github.com/Bpoe/scim-apiserver/internal/admin"
 	"github.com/Bpoe/scim-apiserver/internal/authn"
 	"github.com/Bpoe/scim-apiserver/internal/config"
 	"github.com/Bpoe/scim-apiserver/internal/directory"
 	"github.com/Bpoe/scim-apiserver/internal/httpapi"
-	"github.com/Bpoe/scim-apiserver/internal/scim"
+	"github.com/Bpoe/scim-apiserver/internal/server"
 	"github.com/Bpoe/scim-apiserver/internal/store/postgres"
 )
 
 func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
-	if err := run(os.Args[1:], log); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	err := run(ctx, os.Args[1:], log)
+	stop()
+	if err != nil {
 		log.Error("scim-apiserver stopped", "error", err.Error())
 		os.Exit(1)
 	}
 }
 
-func run(args []string, log *slog.Logger) error {
+func run(ctx context.Context, args []string, log *slog.Logger) error {
 	mode := "serve"
 	if len(args) == 1 {
 		mode = args[0]
@@ -42,8 +44,6 @@ func run(args []string, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer cancel()
 	start, done := context.WithTimeout(ctx, time.Minute)
 	defer done()
 	store, err := postgres.Open(start, cfg.Database)
@@ -90,40 +90,38 @@ func run(args []string, log *slog.Logger) error {
 		return err
 	}
 	done()
-	authentication := authn.Middleware{Store: store, Passwords: passwords, Audit: store, Error: httpapi.Error}
-	adminAPI := admin.Handler{Directory: service}
-	scimAPI := scim.Handler{Directory: service, BaseURL: cfg.BaseURL}
-	routes := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if httpapi.IsSCIM(r) {
-			scimAPI.ServeHTTP(w, r)
-			return
-		}
-		if strings.HasPrefix(r.URL.Path, "/admin/v1/") {
-			adminAPI.ServeHTTP(w, r)
-			return
-		}
-		httpapi.Error(w, r, http.StatusNotFound, "Resource does not exist.")
-	})
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.Listen)
+	if err != nil {
+		return errors.New("cannot listen on configured HTTP address")
+	}
+	defer listener.Close()
 
 	observer := &httpapi.Observer{Log: log}
-	go observer.Metrics(ctx)
-	go pruneAudit(ctx, store, log, cfg.AuditRetention)
-	server := &http.Server{
-		Addr: cfg.Listen, Handler: httpapi.Request(observer.Wrap(authentication.Wrap(routes))),
+	authentication := authn.Middleware{Store: store, Passwords: passwords, Audit: store}
+	httpServer := &http.Server{
+		Addr: cfg.Listen, Handler: server.NewHandler(service, cfg.BaseURL, authentication, observer),
 		ErrorLog:          stdlog.New(io.Discard, "", 0),
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second,
 		IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10,
 		TLSConfig: cfg.TLS,
 	}
+	background, stopBackground := context.WithCancel(ctx)
+	defer stopBackground()
+	go observer.Metrics(background)
+	go pruneAudit(background, store, log, cfg.AuditRetention)
+	log.Info("scim-apiserver started")
+	return serve(ctx, httpServer, listener)
+}
+
+func serve(ctx context.Context, server *http.Server, listener net.Listener) error {
 	errs := make(chan error, 1)
 	go func() {
-		if cfg.TLS != nil {
-			errs <- server.ListenAndServeTLS("", "")
+		if server.TLSConfig != nil {
+			errs <- server.ServeTLS(listener, "", "")
 			return
 		}
-		errs <- server.ListenAndServe()
+		errs <- server.Serve(listener)
 	}()
-	log.Info("scim-apiserver started")
 	select {
 	case err := <-errs:
 		if !errors.Is(err, http.ErrServerClosed) {

@@ -17,7 +17,7 @@ func metadata(kind, location string, created, modified time.Time) document {
 		"created": created.UTC().Format(time.RFC3339Nano), "lastModified": modified.UTC().Format(time.RFC3339Nano)}
 }
 
-func (h Handler) userDocument(u directory.User) document {
+func (h handler) userDocument(u directory.User) document {
 	out := maps.Clone(u.Profile)
 	if out == nil {
 		out = make(document)
@@ -70,7 +70,7 @@ func userReplacement(input document) (document, error) {
 	return objectFields(input, userSchema.attrs, true)
 }
 
-func (h Handler) createUser(w http.ResponseWriter, r *http.Request) {
+func (h handler) createUser(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	p := authn.FromContext(ctx)
 	fail := func(err error) { writeError(w, h.Directory.Reject(ctx, p, "user.create", "User", err)) }
@@ -101,7 +101,7 @@ func (h Handler) createUser(w http.ResponseWriter, r *http.Request) {
 	respond(w, h.userDocument(u), userSchema, params, http.StatusCreated)
 }
 
-func (h Handler) user(w http.ResponseWriter, r *http.Request, id uuid.UUID) {
+func (h handler) user(w http.ResponseWriter, r *http.Request, id uuid.UUID) {
 	ctx := r.Context()
 	p := authn.FromContext(ctx)
 	switch r.Method {
