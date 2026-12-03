@@ -101,75 +101,78 @@ func (h handler) createUser(w http.ResponseWriter, r *http.Request) {
 	respond(w, h.userDocument(u), userSchema, params, http.StatusCreated)
 }
 
-func (h handler) user(w http.ResponseWriter, r *http.Request, id uuid.UUID) {
+func (h handler) getUser(w http.ResponseWriter, r *http.Request, id uuid.UUID) {
 	ctx := r.Context()
 	p := authn.FromContext(ctx)
-	switch r.Method {
-	case http.MethodGet:
-		u, err := h.Directory.User(ctx, p, id)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		params, err := resourceProjection(r)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		respond(w, h.userDocument(u), userSchema, params, http.StatusOK)
-	case http.MethodDelete:
-		if _, err := h.Directory.User(ctx, p, id); err != nil {
-			writeError(w, h.Directory.Reject(ctx, p, "user.delete", "User", err))
-			return
-		}
-		if _, err := resourceProjection(r); err != nil {
-			writeError(w, h.Directory.Reject(ctx, p, "user.delete", "User", err))
-			return
-		}
-		if err := h.Directory.DeleteUser(ctx, p, id); err != nil {
-			writeError(w, err)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	case http.MethodPut, http.MethodPatch:
-		var params projection
-		var ops []operation
-		var replacement document
-		decode := sync.OnceValue(func() error {
-			var err error
-			params, err = resourceProjection(r)
-			if err != nil {
-				return err
-			}
-			body, err := httpapi.Object(w, r)
-			if err != nil {
-				return err
-			}
-			if r.Method == http.MethodPatch {
-				ops, err = operations(body)
-			} else {
-				replacement, err = userReplacement(body)
-			}
-			return err
-		})
-		u, err := h.Directory.EditUser(ctx, p, id, func(before directory.User, emit func(directory.UserChange) error) error {
-			if err := decode(); err != nil {
-				return err
-			}
-			if r.Method == http.MethodPut {
-				return emit(userChange(replacement, nil))
-			}
-			_, err := applyPatch(userSchema, h.userDocument(before), ops, func(doc document, touched []string) error {
-				return emit(userChange(doc, touched))
-			})
-			return err
-		})
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		respond(w, h.userDocument(u), userSchema, params, http.StatusOK)
-	default:
-		httpapi.Allow(w, r, "GET, PUT, PATCH, DELETE")
+	u, err := h.Directory.User(ctx, p, id)
+	if err != nil {
+		writeError(w, err)
+		return
 	}
+	params, err := resourceProjection(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	respond(w, h.userDocument(u), userSchema, params, http.StatusOK)
+}
+
+func (h handler) deleteUser(w http.ResponseWriter, r *http.Request, id uuid.UUID) {
+	ctx := r.Context()
+	p := authn.FromContext(ctx)
+	if _, err := h.Directory.User(ctx, p, id); err != nil {
+		writeError(w, h.Directory.Reject(ctx, p, "user.delete", "User", err))
+		return
+	}
+	if _, err := resourceProjection(r); err != nil {
+		writeError(w, h.Directory.Reject(ctx, p, "user.delete", "User", err))
+		return
+	}
+	if err := h.Directory.DeleteUser(ctx, p, id); err != nil {
+		writeError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h handler) updateUser(w http.ResponseWriter, r *http.Request, id uuid.UUID) {
+	ctx := r.Context()
+	p := authn.FromContext(ctx)
+	var params projection
+	var ops []operation
+	var replacement document
+	decode := sync.OnceValue(func() error {
+		var err error
+		params, err = resourceProjection(r)
+		if err != nil {
+			return err
+		}
+		body, err := httpapi.Object(w, r)
+		if err != nil {
+			return err
+		}
+		if r.Method == http.MethodPatch {
+			ops, err = operations(body)
+		} else {
+			replacement, err = userReplacement(body)
+		}
+		return err
+	})
+	u, err := h.Directory.EditUser(ctx, p, id, func(before directory.User, emit func(directory.UserChange) error) error {
+		if err := decode(); err != nil {
+			return err
+		}
+		if r.Method == http.MethodPut {
+			return emit(userChange(replacement, nil))
+		}
+		_, err := applyPatch(userSchema, h.userDocument(before), ops, func(doc document, touched []string) error {
+			return emit(userChange(doc, touched))
+		})
+		return err
+	})
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	respond(w, h.userDocument(u), userSchema, params, http.StatusOK)
 }

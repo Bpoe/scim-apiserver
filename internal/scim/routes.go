@@ -14,24 +14,42 @@ import (
 func NewHandler(service directory.Service, baseURL string) http.Handler {
 	h := handler{Directory: service, BaseURL: baseURL}
 	mux := http.NewServeMux()
-	mux.HandleFunc("/v2/ServiceProviderConfig", h.discoveryRoute("ServiceProviderConfig"))
-	mux.HandleFunc("/v2/ResourceTypes", h.discoveryRoute("ResourceTypes"))
-	mux.HandleFunc("/v2/ResourceTypes/{id}", h.discoveryRoute("ResourceTypes"))
-	mux.HandleFunc("/v2/Schemas", h.discoveryRoute("Schemas"))
-	mux.HandleFunc("/v2/Schemas/{id}", h.discoveryRoute("Schemas"))
-	mux.HandleFunc("/v2/.search", h.search(rootSchema))
-	mux.HandleFunc("/v2/Users", h.collection(userSchema, h.createUser))
-	mux.HandleFunc("/v2/Users/.search", h.search(userSchema))
-	mux.HandleFunc("/v2/Users/{id}", h.userByID)
-	mux.HandleFunc("/v2/Groups", h.collection(groupSchema, h.createGroup))
-	mux.HandleFunc("/v2/Groups/.search", h.search(groupSchema))
-	mux.HandleFunc("/v2/Groups/{id}", h.group)
-	mux.HandleFunc("/v2/Me", func(w http.ResponseWriter, r *http.Request) {
-		h.user(w, r, authn.FromContext(r.Context()).UserID)
-	})
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		writeError(w, directory.ErrNotFound)
-	})
+	mux.HandleFunc("GET /v2/ServiceProviderConfig", h.discoveryRoute("ServiceProviderConfig"))
+	mux.HandleFunc("GET /v2/ResourceTypes", h.discoveryRoute("ResourceTypes"))
+	mux.HandleFunc("GET /v2/ResourceTypes/{id}", h.discoveryRoute("ResourceTypes"))
+	mux.HandleFunc("GET /v2/Schemas", h.discoveryRoute("Schemas"))
+	mux.HandleFunc("GET /v2/Schemas/{id}", h.discoveryRoute("Schemas"))
+	mux.HandleFunc("POST /v2/.search", h.search(rootSchema))
+
+	mux.HandleFunc("GET /v2/Users", h.search(userSchema))
+	mux.HandleFunc("POST /v2/Users", h.createUser)
+	mux.HandleFunc("GET /v2/Users/{id}", h.withUserID(h.getUser))
+	mux.HandleFunc("PUT /v2/Users/{id}", h.withUserID(h.updateUser))
+	mux.HandleFunc("PATCH /v2/Users/{id}", h.withUserID(h.updateUser))
+	mux.HandleFunc("DELETE /v2/Users/{id}", h.withUserID(h.deleteUser))
+
+	mux.HandleFunc("GET /v2/Groups", h.search(groupSchema))
+	mux.HandleFunc("POST /v2/Groups", h.createGroup)
+	mux.HandleFunc("GET /v2/Groups/{id}", h.withGroupID(h.getGroup))
+	mux.HandleFunc("PUT /v2/Groups/{id}", h.withGroupID(h.updateGroup))
+	mux.HandleFunc("PATCH /v2/Groups/{id}", h.withGroupID(h.updateGroup))
+	mux.HandleFunc("DELETE /v2/Groups/{id}", h.withGroupID(h.deleteGroup))
+
+	mux.HandleFunc("GET /v2/Me", h.withUserID(h.getUser))
+	mux.HandleFunc("PUT /v2/Me", h.withUserID(h.updateUser))
+	mux.HandleFunc("PATCH /v2/Me", h.withUserID(h.updateUser))
+	mux.HandleFunc("DELETE /v2/Me", h.withUserID(h.deleteUser))
+
+	// Reserve the search URLs for every method so a failed method match
+	// cannot fall through to a resource ID wildcard.
+	search := http.NewServeMux()
+	search.HandleFunc("POST /v2/Users/.search", h.search(userSchema))
+	search.HandleFunc("POST /v2/Groups/.search", h.search(groupSchema))
+	routes := http.NewServeMux()
+	routes.Handle("/v2/Users/.search", search)
+	routes.Handle("/v2/Groups/.search", search)
+	routes.Handle("/", mux)
+	api := httpapi.RoutingErrors(routes)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Vary", "Accept")
@@ -46,32 +64,17 @@ func NewHandler(service directory.Service, baseURL string) http.Handler {
 			return
 		}
 		collection, _, _ := strings.Cut(rest, "/")
-		// Keep the collection names literal and suppress ServeMux's path redirects.
-		// The escaped path keeps a schema URI within its single wildcard segment.
 		if strings.Contains(collection, "%") || path.Clean(escaped) != escaped {
 			writeError(w, directory.ErrNotFound)
 			return
 		}
-		mux.ServeHTTP(w, r)
+		api.ServeHTTP(w, r)
 	})
-}
-
-func (h handler) collection(s schema, create http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case http.MethodGet:
-			h.searchResources(w, r, s, false)
-		case http.MethodPost:
-			create(w, r)
-		default:
-			httpapi.Allow(w, r, "GET, POST")
-		}
-	}
 }
 
 func (h handler) search(s schema) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		h.searchResources(w, r, s, true)
+		h.searchResources(w, r, s)
 	}
 }
 
@@ -81,12 +84,31 @@ func (h handler) discoveryRoute(resource string) http.HandlerFunc {
 	}
 }
 
-func (h handler) userByID(w http.ResponseWriter, r *http.Request) {
-	raw := r.PathValue("id")
-	id, err := uuid.Parse(raw)
-	if err != nil || len(raw) != 36 {
-		writeError(w, directory.ErrNotFound)
-		return
+func (h handler) withUserID(serve func(http.ResponseWriter, *http.Request, uuid.UUID)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		raw := r.PathValue("id")
+		if raw == "" {
+			// /Me has no path parameter and always uses the authenticated caller.
+			serve(w, r, authn.FromContext(r.Context()).UserID)
+			return
+		}
+		id, err := uuid.Parse(raw)
+		if err != nil || len(raw) != 36 {
+			writeError(w, directory.ErrNotFound)
+			return
+		}
+		serve(w, r, id)
 	}
-	h.user(w, r, id)
+}
+
+func (h handler) withGroupID(serve func(http.ResponseWriter, *http.Request, uuid.UUID)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		raw := r.PathValue("id")
+		id, err := uuid.Parse(raw)
+		if err != nil || len(raw) != 36 || id == uuid.Nil {
+			writeError(w, directory.ErrNotFound)
+			return
+		}
+		serve(w, r, id)
+	}
 }

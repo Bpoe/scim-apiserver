@@ -49,11 +49,7 @@ func accepts(headers []string) bool {
 	return best > 0 && quality > 0
 }
 
-func (h handler) searchResources(w http.ResponseWriter, r *http.Request, s schema, post bool) {
-	if post && r.Method != http.MethodPost {
-		httpapi.Allow(w, r, "POST")
-		return
-	}
+func (h handler) searchResources(w http.ResponseWriter, r *http.Request, s schema) {
 	p := authn.FromContext(r.Context())
 	if err := h.Directory.RequireTenantAdmin(p); err != nil {
 		writeError(w, err)

@@ -23,9 +23,12 @@ func TestHTTPRouting(t *testing.T) {
 		allow                     string
 	}{
 		{http.MethodGet, userPath, admin, httpapi.SCIM, 200, ""},
-		{http.MethodHead, userPath, admin, httpapi.SCIM, 405, "GET, PUT, PATCH, DELETE"},
+		{http.MethodHead, userPath, admin, httpapi.SCIM, 200, ""},
+		{http.MethodHead, userPath, "", httpapi.SCIM, 401, ""},
+		{http.MethodOptions, userPath, admin, httpapi.SCIM, 405, "DELETE, GET, HEAD, PATCH, PUT"},
 		{http.MethodGet, "/v2/Users/.search", admin, httpapi.SCIM, 405, "POST"},
 		{http.MethodGet, "/v2/Groups/.search", admin, httpapi.SCIM, 405, "POST"},
+		{http.MethodOptions, "/v2/Groups/.search", admin, httpapi.SCIM, 405, "POST"},
 		{http.MethodGet, "/v2/Users/missing", admin, httpapi.SCIM, 404, ""},
 		{http.MethodGet, "/v2/Users/", admin, httpapi.SCIM, 404, ""},
 		{http.MethodGet, "/v2//Users", admin, httpapi.SCIM, 404, ""},
@@ -35,7 +38,8 @@ func TestHTTPRouting(t *testing.T) {
 		{http.MethodGet, "/v3/Users", admin, httpapi.SCIM, 400, ""},
 		{http.MethodGet, tenantPath, operator, httpapi.JSON, 200, ""},
 		{http.MethodGet, tenantPath, admin, httpapi.JSON, 403, ""},
-		{http.MethodHead, tenantPath, operator, httpapi.JSON, 405, "GET, PATCH, DELETE"},
+		{http.MethodHead, tenantPath, operator, httpapi.JSON, 200, ""},
+		{http.MethodOptions, tenantPath, operator, httpapi.JSON, 405, "DELETE, GET, HEAD, PATCH"},
 		{http.MethodOptions, tenantPath + "/domains/bad-id", operator, httpapi.JSON, 405, "DELETE"},
 		{http.MethodDelete, tenantPath + "/domains/bad-id", operator, httpapi.JSON, 404, ""},
 		{http.MethodGet, "/admin/v1/%74enants", operator, httpapi.JSON, 404, ""},
@@ -57,8 +61,16 @@ func TestHTTPRouting(t *testing.T) {
 			if tc.media == httpapi.SCIM && tc.status != http.StatusUnauthorized && w.Header().Get("Vary") != "Accept" {
 				t.Error("missing Vary: Accept")
 			}
-			if tc.status == http.StatusBadRequest && object(t, w)["scimType"] != "invalidVers" {
-				t.Error("incorrect SCIM version error")
+			switch tc.status {
+			case http.StatusBadRequest:
+				if object(t, w)["scimType"] != "invalidVers" {
+					t.Error("incorrect SCIM version error")
+				}
+			case http.StatusMethodNotAllowed:
+				body := object(t, w)
+				if tc.media == httpapi.SCIM && body["status"] != "405" || tc.media == httpapi.JSON && body["error"] == nil {
+					t.Error("incorrect method error")
+				}
 			}
 		})
 	}

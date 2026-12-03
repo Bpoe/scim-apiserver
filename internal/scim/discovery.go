@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/Bpoe/scim-apiserver/internal/directory"
-	"github.com/Bpoe/scim-apiserver/internal/httpapi"
 )
 
 func discoveryMeta(kind, loc string) document {
@@ -56,10 +55,6 @@ func (h handler) schemaDocument(s schema) document {
 }
 
 func (h handler) discovery(w http.ResponseWriter, r *http.Request, resource, id string) {
-	if r.Method != http.MethodGet {
-		httpapi.Allow(w, r, "GET")
-		return
-	}
 	params, err := resourceProjection(r)
 	if err != nil {
 		writeError(w, err)

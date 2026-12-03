@@ -53,47 +53,38 @@ func groupChange(doc document) (directory.GroupChange, error) {
 	return change, nil
 }
 
-func (h handler) group(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	group, err := uuid.Parse(id)
-	if err != nil || len(id) != 36 || group == uuid.Nil {
-		writeError(w, directory.ErrNotFound)
-		return
-	}
+func (h handler) getGroup(w http.ResponseWriter, r *http.Request, group uuid.UUID) {
 	ctx := r.Context()
 	p := authn.FromContext(ctx)
-	switch r.Method {
-	case http.MethodGet:
-		g, err := h.Directory.Group(ctx, p, group)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		params, err := resourceProjection(r)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		respond(w, h.groupDocument(g), groupSchema, params, http.StatusOK)
-	case http.MethodDelete:
-		if _, err := h.Directory.Group(ctx, p, group); err != nil {
-			writeError(w, h.Directory.Reject(ctx, p, "group.delete", "Group", err))
-			return
-		}
-		if _, err := resourceProjection(r); err != nil {
-			writeError(w, h.Directory.Reject(ctx, p, "group.delete", "Group", err))
-			return
-		}
-		if err := h.Directory.DeleteGroup(ctx, p, group); err != nil {
-			writeError(w, err)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	case http.MethodPut, http.MethodPatch:
-		h.updateGroup(w, r, group)
-	default:
-		httpapi.Allow(w, r, "GET, PUT, PATCH, DELETE")
+	g, err := h.Directory.Group(ctx, p, group)
+	if err != nil {
+		writeError(w, err)
+		return
 	}
+	params, err := resourceProjection(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	respond(w, h.groupDocument(g), groupSchema, params, http.StatusOK)
+}
+
+func (h handler) deleteGroup(w http.ResponseWriter, r *http.Request, group uuid.UUID) {
+	ctx := r.Context()
+	p := authn.FromContext(ctx)
+	if _, err := h.Directory.Group(ctx, p, group); err != nil {
+		writeError(w, h.Directory.Reject(ctx, p, "group.delete", "Group", err))
+		return
+	}
+	if _, err := resourceProjection(r); err != nil {
+		writeError(w, h.Directory.Reject(ctx, p, "group.delete", "Group", err))
+		return
+	}
+	if err := h.Directory.DeleteGroup(ctx, p, group); err != nil {
+		writeError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (h handler) createGroup(w http.ResponseWriter, r *http.Request) {

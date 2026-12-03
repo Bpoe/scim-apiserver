@@ -453,7 +453,7 @@ docs/
 
 Use idiomatic Go, context-aware database calls, small interfaces at real boundaries, testable services, and no speculative provider framework. Prefer the standard library for HTTP and JSON and well-maintained dependencies for PostgreSQL, UUIDs, PRECIS and Argon2id. Pin dependencies through the module files. No special framework is required.
 
-SCIM and administrative route registrations use `net/http.ServeMux`. The adapters define accepted methods and return protocol-specific JSON for unsupported routes and methods. Production and PostgreSQL integration tests use the same HTTP handler assembly. The process binds its listener before reporting startup and drains in-flight requests on shutdown.
+SCIM and administrative endpoints register methods and paths with `net/http.ServeMux`. The mux dispatches methods, supports `HEAD` on `GET` routes, and computes `Allow`. The adapters serialize routing errors in the API's JSON format. Production and PostgreSQL integration tests use the same HTTP handler assembly. The process binds its listener before reporting startup and drains in-flight requests on shutdown.
 
 ## 12. Implementation milestones and acceptance criteria
 

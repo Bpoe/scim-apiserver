@@ -207,7 +207,7 @@ func TestUsersSearchAndDiscovery(t *testing.T) {
 	}
 	w = f.call("OPTIONS", "/v2/Users", admin, password, "")
 	status(t, w, 405)
-	if w.Header().Get("Allow") != "GET, POST" {
+	if w.Header().Get("Allow") != "GET, HEAD, POST" {
 		t.Fatal("wrong Allow header")
 	}
 }

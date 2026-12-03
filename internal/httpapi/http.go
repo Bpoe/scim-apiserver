@@ -56,11 +56,6 @@ func Write(w http.ResponseWriter, status int, media string, value any) {
 	_ = json.NewEncoder(w).Encode(value)
 }
 
-func Allow(w http.ResponseWriter, r *http.Request, methods string) {
-	w.Header().Set("Allow", methods)
-	Error(w, r, http.StatusMethodNotAllowed, "Method not allowed.")
-}
-
 var (
 	ErrMedia     = errors.New("unsupported request content type")
 	ErrBody      = errors.New("invalid JSON request")
