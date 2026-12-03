@@ -19,32 +19,32 @@ func NewHandler(service directory.Service, baseURL string) http.Handler {
 	mux.HandleFunc("GET /v2/ResourceTypes/{id}", h.discoveryRoute("ResourceTypes"))
 	mux.HandleFunc("GET /v2/Schemas", h.discoveryRoute("Schemas"))
 	mux.HandleFunc("GET /v2/Schemas/{id}", h.discoveryRoute("Schemas"))
-	mux.HandleFunc("POST /v2/.search", h.search(rootSchema))
+	mux.HandleFunc("POST /v2/.search", h.search(rootSchema, searchBody))
 
-	mux.HandleFunc("GET /v2/Users", h.search(userSchema))
+	mux.HandleFunc("GET /v2/Users", h.search(userSchema, searchQuery))
 	mux.HandleFunc("POST /v2/Users", h.createUser)
 	mux.HandleFunc("GET /v2/Users/{id}", h.withUserID(h.getUser))
-	mux.HandleFunc("PUT /v2/Users/{id}", h.withUserID(h.updateUser))
-	mux.HandleFunc("PATCH /v2/Users/{id}", h.withUserID(h.updateUser))
+	mux.HandleFunc("PUT /v2/Users/{id}", h.withUserID(h.replaceUser))
+	mux.HandleFunc("PATCH /v2/Users/{id}", h.withUserID(h.patchUser))
 	mux.HandleFunc("DELETE /v2/Users/{id}", h.withUserID(h.deleteUser))
 
-	mux.HandleFunc("GET /v2/Groups", h.search(groupSchema))
+	mux.HandleFunc("GET /v2/Groups", h.search(groupSchema, searchQuery))
 	mux.HandleFunc("POST /v2/Groups", h.createGroup)
 	mux.HandleFunc("GET /v2/Groups/{id}", h.withGroupID(h.getGroup))
-	mux.HandleFunc("PUT /v2/Groups/{id}", h.withGroupID(h.updateGroup))
-	mux.HandleFunc("PATCH /v2/Groups/{id}", h.withGroupID(h.updateGroup))
+	mux.HandleFunc("PUT /v2/Groups/{id}", h.withGroupID(h.replaceGroup))
+	mux.HandleFunc("PATCH /v2/Groups/{id}", h.withGroupID(h.patchGroup))
 	mux.HandleFunc("DELETE /v2/Groups/{id}", h.withGroupID(h.deleteGroup))
 
 	mux.HandleFunc("GET /v2/Me", h.withUserID(h.getUser))
-	mux.HandleFunc("PUT /v2/Me", h.withUserID(h.updateUser))
-	mux.HandleFunc("PATCH /v2/Me", h.withUserID(h.updateUser))
+	mux.HandleFunc("PUT /v2/Me", h.withUserID(h.replaceUser))
+	mux.HandleFunc("PATCH /v2/Me", h.withUserID(h.patchUser))
 	mux.HandleFunc("DELETE /v2/Me", h.withUserID(h.deleteUser))
 
 	// Reserve the search URLs for every method so a failed method match
 	// cannot fall through to a resource ID wildcard.
 	search := http.NewServeMux()
-	search.HandleFunc("POST /v2/Users/.search", h.search(userSchema))
-	search.HandleFunc("POST /v2/Groups/.search", h.search(groupSchema))
+	search.HandleFunc("POST /v2/Users/.search", h.search(userSchema, searchBody))
+	search.HandleFunc("POST /v2/Groups/.search", h.search(groupSchema, searchBody))
 	routes := http.NewServeMux()
 	routes.Handle("/v2/Users/.search", search)
 	routes.Handle("/v2/Groups/.search", search)
@@ -72,9 +72,9 @@ func NewHandler(service directory.Service, baseURL string) http.Handler {
 	})
 }
 
-func (h handler) search(s schema) http.HandlerFunc {
+func (h handler) search(s schema, decode func(http.ResponseWriter, *http.Request) (searchRequest, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		h.searchResources(w, r, s)
+		h.searchResources(w, r, s, decode)
 	}
 }
 

@@ -123,45 +123,64 @@ func (h handler) createGroup(w http.ResponseWriter, r *http.Request) {
 	respond(w, h.groupDocument(g), groupSchema, params, http.StatusCreated)
 }
 
-func (h handler) updateGroup(w http.ResponseWriter, r *http.Request, id uuid.UUID) {
+func (h handler) replaceGroup(w http.ResponseWriter, r *http.Request, id uuid.UUID) {
+	h.editGroup(w, r, id, func(body document) (directory.GroupEditor, error) {
+		replacement, err := groupReplacement(body)
+		if err != nil {
+			return nil, err
+		}
+		change, err := groupChange(replacement)
+		if err != nil {
+			return nil, err
+		}
+		return func(_ directory.Group, emit func(directory.GroupChange) error) error {
+			return emit(change)
+		}, nil
+	})
+}
+
+func (h handler) patchGroup(w http.ResponseWriter, r *http.Request, id uuid.UUID) {
+	h.editGroup(w, r, id, func(body document) (directory.GroupEditor, error) {
+		ops, err := operations(body)
+		if err != nil {
+			return nil, err
+		}
+		return func(before directory.Group, emit func(directory.GroupChange) error) error {
+			_, err := applyPatch(groupSchema, h.groupDocument(before), ops, func(doc document, _ []string) error {
+				change, err := groupChange(doc)
+				if err != nil {
+					return err
+				}
+				return emit(change)
+			})
+			return err
+		}, nil
+	})
+}
+
+func (h handler) editGroup(w http.ResponseWriter, r *http.Request, id uuid.UUID, prepare func(document) (directory.GroupEditor, error)) {
 	ctx := r.Context()
 	p := authn.FromContext(ctx)
 	var params projection
-	var ops []operation
-	var replacement document
-	decode := sync.OnceValue(func() error {
+	// Decode after authorization and keep the instructions for any retry.
+	editor := sync.OnceValues(func() (directory.GroupEditor, error) {
 		var err error
 		params, err = resourceProjection(r)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		body, err := httpapi.Object(w, r)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if r.Method == http.MethodPatch {
-			ops, err = operations(body)
-		} else {
-			replacement, err = groupReplacement(body)
-		}
-		return err
+		return prepare(body)
 	})
 	g, err := h.Directory.EditGroup(ctx, p, id, func(before directory.Group, emit func(directory.GroupChange) error) error {
-		if err := decode(); err != nil {
+		edit, err := editor()
+		if err != nil {
 			return err
 		}
-		step := func(doc document, _ []string) error {
-			change, err := groupChange(doc)
-			if err != nil {
-				return err
-			}
-			return emit(change)
-		}
-		if r.Method == http.MethodPut {
-			return step(replacement, nil)
-		}
-		_, err := applyPatch(groupSchema, h.groupDocument(before), ops, step)
-		return err
+		return edit(before, emit)
 	})
 	if err != nil {
 		writeError(w, err)

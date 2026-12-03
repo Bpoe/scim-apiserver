@@ -49,13 +49,13 @@ func accepts(headers []string) bool {
 	return best > 0 && quality > 0
 }
 
-func (h handler) searchResources(w http.ResponseWriter, r *http.Request, s schema) {
+func (h handler) searchResources(w http.ResponseWriter, r *http.Request, s schema, decode func(http.ResponseWriter, *http.Request) (searchRequest, error)) {
 	p := authn.FromContext(r.Context())
 	if err := h.Directory.RequireTenantAdmin(p); err != nil {
 		writeError(w, err)
 		return
 	}
-	params, err := listParameters(w, r)
+	params, err := decode(w, r)
 	if err != nil {
 		writeError(w, err)
 		return

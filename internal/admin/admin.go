@@ -15,133 +15,239 @@ type handler struct {
 	Directory directory.Service
 }
 
-func (h handler) serve(w http.ResponseWriter, r *http.Request, platform bool, action, kind string) {
+type request struct {
+	w         http.ResponseWriter
+	r         *http.Request
+	principal authn.Principal
+	reject    func(error)
+}
+
+func (h handler) authorize(w http.ResponseWriter, r *http.Request, require func(authn.Principal) error, action, kind string) (request, bool) {
 	ctx := r.Context()
 	p := authn.FromContext(ctx)
-	fail := func(err error) { writeError(w, r, h.Directory.Reject(ctx, p, action, kind, err)) }
-	authorize := h.Directory.RequireTenantAdmin
-	if platform {
-		authorize = h.Directory.RequirePlatformAdmin
+	req := request{w: w, r: r, principal: p, reject: func(err error) {
+		writeError(w, r, h.Directory.Reject(ctx, p, action, kind, err))
+	}}
+	if err := require(p); err != nil {
+		req.reject(err)
+		return request{}, false
 	}
-	if err := authorize(p); err != nil {
-		fail(err)
-		return
-	}
+	return req, true
+}
 
-	tenant := p.TenantID
-	if raw := r.PathValue("tenant"); raw != "" {
-		id, err := parseID(raw)
-		if err != nil {
-			fail(err)
-			return
-		}
-		tenant = id
+func (req request) id(name string) (uuid.UUID, bool) {
+	raw := req.r.PathValue(name)
+	id, err := uuid.Parse(raw)
+	if err != nil || len(raw) != 36 || id == uuid.Nil {
+		req.reject(directory.ErrNotFound)
+		return uuid.Nil, false
 	}
-	var target uuid.UUID
-	if raw := r.PathValue("target"); raw != "" {
-		id, err := parseID(raw)
-		if err != nil {
-			fail(err)
-			return
-		}
-		target = id
-	}
+	return id, true
+}
 
-	var result any
-	var err error
-	status := http.StatusOK
-	decoded := true
-	decode := func(out any) error { err := httpapi.Body(w, r, out); decoded = err == nil; return err }
-	switch action {
-	case "tenant.create":
-		var input struct {
-			Name          string             `json:"name"`
-			Domain        string             `json:"domain"`
-			Administrator directory.NewAdmin `json:"administrator"`
-		}
-		if err = decode(&input); err == nil {
-			var out directory.Provisioned
-			out, err = h.Directory.Provision(ctx, p, input.Name, input.Domain, input.Administrator)
-			result = map[string]any{"tenant": tenantJSON(out.Tenant), "domain": domainJSON(out.Domain), "administratorId": out.AdministratorID}
-		}
-		status = http.StatusCreated
-	case "tenant.list":
-		var data []directory.Tenant
-		data, err = h.Directory.ListTenants(ctx, p)
-		tenants := make([]map[string]any, 0, len(data))
-		for _, t := range data {
-			tenants = append(tenants, tenantJSON(t))
-		}
-		result = map[string]any{"tenants": tenants}
-	case "tenant.read":
-		var out directory.Tenant
-		out, err = h.Directory.Tenant(ctx, p, tenant)
-		result = tenantJSON(out)
-	case "tenant.update":
-		var change directory.TenantUpdate
-		if err = decode(&change); err == nil {
-			var out directory.Tenant
-			out, err = h.Directory.UpdateTenant(ctx, p, tenant, change)
-			result = tenantJSON(out)
-		}
-	case "tenant.delete":
-		err = h.Directory.DeleteTenant(ctx, p, tenant)
-		status = http.StatusNoContent
-	case "domain.list":
-		var data []directory.Domain
-		if platform {
-			data, err = h.Directory.PlatformDomains(ctx, p, tenant)
-		} else {
-			data, err = h.Directory.TenantDomains(ctx, p)
-		}
-		domains := make([]map[string]any, 0, len(data))
-		for _, d := range data {
-			domains = append(domains, domainJSON(d))
-		}
-		result = map[string]any{"domains": domains}
-	case "domain.assign":
-		var input struct {
-			Name string `json:"name"`
-		}
-		if err = decode(&input); err == nil {
-			var out directory.Domain
-			out, err = h.Directory.Assign(ctx, p, tenant, input.Name)
-			result = domainJSON(out)
-		}
-		status = http.StatusCreated
-	case "domain.remove":
-		err = h.Directory.RemoveDomain(ctx, p, tenant, target)
-		status = http.StatusNoContent
-	case "tenant.recovery":
-		var input directory.NewAdmin
-		if err = decode(&input); err == nil {
-			var id uuid.UUID
-			id, err = h.Directory.RecoverTenant(ctx, p, tenant, input)
-			result = map[string]uuid.UUID{"id": id}
-		}
-		status = http.StatusCreated
-	case "role.list":
-		var ids []uuid.UUID
-		ids, err = h.Directory.ListTenantAdmins(ctx, p)
-		result = map[string]any{"tenantAdmins": ids}
-	case "role.grant", "role.revoke":
-		err = h.Directory.SetTenantAdmin(ctx, p, target, action == "role.grant")
-		status = http.StatusNoContent
+func (req request) decode(out any) bool {
+	if err := httpapi.Body(req.w, req.r, out); err != nil {
+		req.reject(err)
+		return false
 	}
+	return true
+}
+
+func (req request) respond(status int, value any, err error) {
 	if err != nil {
-		if !decoded {
-			fail(err)
-		} else {
-			writeError(w, r, err)
-		}
+		writeError(req.w, req.r, err)
 		return
 	}
-
 	if status == http.StatusNoContent {
-		w.WriteHeader(status)
+		req.w.WriteHeader(status)
 		return
 	}
-	httpapi.Write(w, status, httpapi.JSON, result)
+	httpapi.Write(req.w, status, httpapi.JSON, value)
+}
+
+func (h handler) createTenant(w http.ResponseWriter, r *http.Request) {
+	req, ok := h.authorize(w, r, h.Directory.RequirePlatformAdmin, "tenant.create", "Tenant")
+	if !ok {
+		return
+	}
+	var input struct {
+		Name          string             `json:"name"`
+		Domain        string             `json:"domain"`
+		Administrator directory.NewAdmin `json:"administrator"`
+	}
+	if !req.decode(&input) {
+		return
+	}
+	out, err := h.Directory.Provision(r.Context(), req.principal, input.Name, input.Domain, input.Administrator)
+	req.respond(http.StatusCreated, map[string]any{
+		"tenant": tenantJSON(out.Tenant), "domain": domainJSON(out.Domain), "administratorId": out.AdministratorID,
+	}, err)
+}
+
+func (h handler) listTenants(w http.ResponseWriter, r *http.Request) {
+	req, ok := h.authorize(w, r, h.Directory.RequirePlatformAdmin, "tenant.list", "Tenant")
+	if !ok {
+		return
+	}
+	data, err := h.Directory.ListTenants(r.Context(), req.principal)
+	tenants := make([]map[string]any, 0, len(data))
+	for _, tenant := range data {
+		tenants = append(tenants, tenantJSON(tenant))
+	}
+	req.respond(http.StatusOK, map[string]any{"tenants": tenants}, err)
+}
+
+func (h handler) getTenant(w http.ResponseWriter, r *http.Request) {
+	req, ok := h.authorize(w, r, h.Directory.RequirePlatformAdmin, "tenant.read", "Tenant")
+	if !ok {
+		return
+	}
+	tenant, ok := req.id("tenant")
+	if !ok {
+		return
+	}
+	out, err := h.Directory.Tenant(r.Context(), req.principal, tenant)
+	req.respond(http.StatusOK, tenantJSON(out), err)
+}
+
+func (h handler) updateTenant(w http.ResponseWriter, r *http.Request) {
+	req, ok := h.authorize(w, r, h.Directory.RequirePlatformAdmin, "tenant.update", "Tenant")
+	if !ok {
+		return
+	}
+	tenant, ok := req.id("tenant")
+	if !ok {
+		return
+	}
+	var change directory.TenantUpdate
+	if !req.decode(&change) {
+		return
+	}
+	out, err := h.Directory.UpdateTenant(r.Context(), req.principal, tenant, change)
+	req.respond(http.StatusOK, tenantJSON(out), err)
+}
+
+func (h handler) deleteTenant(w http.ResponseWriter, r *http.Request) {
+	req, ok := h.authorize(w, r, h.Directory.RequirePlatformAdmin, "tenant.delete", "Tenant")
+	if !ok {
+		return
+	}
+	tenant, ok := req.id("tenant")
+	if !ok {
+		return
+	}
+	err := h.Directory.DeleteTenant(r.Context(), req.principal, tenant)
+	req.respond(http.StatusNoContent, nil, err)
+}
+
+func (h handler) listPlatformDomains(w http.ResponseWriter, r *http.Request) {
+	req, ok := h.authorize(w, r, h.Directory.RequirePlatformAdmin, "domain.list", "Domain")
+	if !ok {
+		return
+	}
+	tenant, ok := req.id("tenant")
+	if !ok {
+		return
+	}
+	domains, err := h.Directory.PlatformDomains(r.Context(), req.principal, tenant)
+	req.respond(http.StatusOK, domainsJSON(domains), err)
+}
+
+func (h handler) listTenantDomains(w http.ResponseWriter, r *http.Request) {
+	req, ok := h.authorize(w, r, h.Directory.RequireTenantAdmin, "domain.list", "Domain")
+	if !ok {
+		return
+	}
+	domains, err := h.Directory.TenantDomains(r.Context(), req.principal)
+	req.respond(http.StatusOK, domainsJSON(domains), err)
+}
+
+func (h handler) assignDomain(w http.ResponseWriter, r *http.Request) {
+	req, ok := h.authorize(w, r, h.Directory.RequirePlatformAdmin, "domain.assign", "Domain")
+	if !ok {
+		return
+	}
+	tenant, ok := req.id("tenant")
+	if !ok {
+		return
+	}
+	var input struct {
+		Name string `json:"name"`
+	}
+	if !req.decode(&input) {
+		return
+	}
+	out, err := h.Directory.Assign(r.Context(), req.principal, tenant, input.Name)
+	req.respond(http.StatusCreated, domainJSON(out), err)
+}
+
+func (h handler) removeDomain(w http.ResponseWriter, r *http.Request) {
+	req, ok := h.authorize(w, r, h.Directory.RequirePlatformAdmin, "domain.remove", "Domain")
+	if !ok {
+		return
+	}
+	tenant, ok := req.id("tenant")
+	if !ok {
+		return
+	}
+	domain, ok := req.id("target")
+	if !ok {
+		return
+	}
+	err := h.Directory.RemoveDomain(r.Context(), req.principal, tenant, domain)
+	req.respond(http.StatusNoContent, nil, err)
+}
+
+func (h handler) createRecoveryAdmin(w http.ResponseWriter, r *http.Request) {
+	req, ok := h.authorize(w, r, h.Directory.RequirePlatformAdmin, "tenant.recovery", "User")
+	if !ok {
+		return
+	}
+	tenant, ok := req.id("tenant")
+	if !ok {
+		return
+	}
+	var input directory.NewAdmin
+	if !req.decode(&input) {
+		return
+	}
+	id, err := h.Directory.RecoverTenant(r.Context(), req.principal, tenant, input)
+	req.respond(http.StatusCreated, map[string]uuid.UUID{"id": id}, err)
+}
+
+func (h handler) listTenantAdmins(w http.ResponseWriter, r *http.Request) {
+	req, ok := h.authorize(w, r, h.Directory.RequireTenantAdmin, "role.list", "User")
+	if !ok {
+		return
+	}
+	ids, err := h.Directory.ListTenantAdmins(r.Context(), req.principal)
+	req.respond(http.StatusOK, map[string]any{"tenantAdmins": ids}, err)
+}
+
+func (h handler) grantTenantAdmin(w http.ResponseWriter, r *http.Request) {
+	req, ok := h.authorize(w, r, h.Directory.RequireTenantAdmin, "role.grant", "User")
+	if !ok {
+		return
+	}
+	target, ok := req.id("target")
+	if !ok {
+		return
+	}
+	err := h.Directory.SetTenantAdmin(r.Context(), req.principal, target, true)
+	req.respond(http.StatusNoContent, nil, err)
+}
+
+func (h handler) revokeTenantAdmin(w http.ResponseWriter, r *http.Request) {
+	req, ok := h.authorize(w, r, h.Directory.RequireTenantAdmin, "role.revoke", "User")
+	if !ok {
+		return
+	}
+	target, ok := req.id("target")
+	if !ok {
+		return
+	}
+	err := h.Directory.SetTenantAdmin(r.Context(), req.principal, target, false)
+	req.respond(http.StatusNoContent, nil, err)
 }
 
 func tenantJSON(t directory.Tenant) map[string]any {
@@ -152,12 +258,12 @@ func domainJSON(d directory.Domain) map[string]any {
 	return map[string]any{"id": d.ID, "name": d.Name, "created": d.Created}
 }
 
-func parseID(raw string) (uuid.UUID, error) {
-	id, err := uuid.Parse(raw)
-	if err != nil || len(raw) != 36 || id == uuid.Nil {
-		return uuid.Nil, directory.ErrNotFound
+func domainsJSON(domains []directory.Domain) map[string]any {
+	items := make([]map[string]any, 0, len(domains))
+	for _, domain := range domains {
+		items = append(items, domainJSON(domain))
 	}
-	return id, nil
+	return map[string]any{"domains": items}
 }
 
 func writeError(w http.ResponseWriter, r *http.Request, err error) {

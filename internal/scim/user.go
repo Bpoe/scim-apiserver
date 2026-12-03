@@ -135,40 +135,57 @@ func (h handler) deleteUser(w http.ResponseWriter, r *http.Request, id uuid.UUID
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (h handler) updateUser(w http.ResponseWriter, r *http.Request, id uuid.UUID) {
+func (h handler) replaceUser(w http.ResponseWriter, r *http.Request, id uuid.UUID) {
+	h.editUser(w, r, id, func(body document) (directory.UserEditor, error) {
+		replacement, err := userReplacement(body)
+		if err != nil {
+			return nil, err
+		}
+		return func(_ directory.User, emit func(directory.UserChange) error) error {
+			return emit(userChange(replacement, nil))
+		}, nil
+	})
+}
+
+func (h handler) patchUser(w http.ResponseWriter, r *http.Request, id uuid.UUID) {
+	h.editUser(w, r, id, func(body document) (directory.UserEditor, error) {
+		ops, err := operations(body)
+		if err != nil {
+			return nil, err
+		}
+		return func(before directory.User, emit func(directory.UserChange) error) error {
+			_, err := applyPatch(userSchema, h.userDocument(before), ops, func(doc document, touched []string) error {
+				return emit(userChange(doc, touched))
+			})
+			return err
+		}, nil
+	})
+}
+
+func (h handler) editUser(w http.ResponseWriter, r *http.Request, id uuid.UUID, prepare func(document) (directory.UserEditor, error)) {
 	ctx := r.Context()
 	p := authn.FromContext(ctx)
 	var params projection
-	var ops []operation
-	var replacement document
-	decode := sync.OnceValue(func() error {
+	// Decode lazily after the service authorizes the edit, and reuse the
+	// decoded instructions if a concurrent update causes the edit to retry.
+	editor := sync.OnceValues(func() (directory.UserEditor, error) {
 		var err error
 		params, err = resourceProjection(r)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		body, err := httpapi.Object(w, r)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if r.Method == http.MethodPatch {
-			ops, err = operations(body)
-		} else {
-			replacement, err = userReplacement(body)
-		}
-		return err
+		return prepare(body)
 	})
 	u, err := h.Directory.EditUser(ctx, p, id, func(before directory.User, emit func(directory.UserChange) error) error {
-		if err := decode(); err != nil {
+		edit, err := editor()
+		if err != nil {
 			return err
 		}
-		if r.Method == http.MethodPut {
-			return emit(userChange(replacement, nil))
-		}
-		_, err := applyPatch(userSchema, h.userDocument(before), ops, func(doc document, touched []string) error {
-			return emit(userChange(doc, touched))
-		})
-		return err
+		return edit(before, emit)
 	})
 	if err != nil {
 		writeError(w, err)

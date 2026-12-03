@@ -81,4 +81,19 @@ func TestHTTPRouting(t *testing.T) {
 	if object(t, w)["id"] != scim.TenantSchema || w.Header().Get("Location") != "https://identity.example"+location {
 		t.Fatal("incorrect discovery response for escaped schema URI")
 	}
+
+	search := encode(map[string]any{"schemas": []string{searchSchema}, "filter": `userName eq "admin@example.org"`})
+	w = f.call(http.MethodPost, "/v2/Users/.search?filter=invalid", admin, password, search)
+	status(t, w, http.StatusOK)
+	if object(t, w)["totalResults"] != float64(1) {
+		t.Fatal("POST search did not use the request body")
+	}
+	status(t, f.call(http.MethodGet, "/v2/Users?filter=invalid", admin, password, search), http.StatusBadRequest)
+
+	patchBody := patch(map[string]any{"op": "replace", "path": "displayName", "value": "Patched"})
+	replacement := userJSON(admin, map[string]any{"displayName": "Replaced"})
+	for _, path := range []string{userPath, "/v2/Me"} {
+		status(t, f.call(http.MethodPut, path, admin, password, patchBody), http.StatusBadRequest)
+		status(t, f.call(http.MethodPatch, path, admin, password, replacement), http.StatusBadRequest)
+	}
 }
