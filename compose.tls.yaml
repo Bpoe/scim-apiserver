@@ -1,0 +1,14 @@
+services:
+  scim-apiserver:
+    environment:
+      SCIM_PUBLIC_BASE_URL: ${SCIM_PUBLIC_BASE_URL:-https://localhost:8443/v2}
+      SCIM_TLS_CERT_FILE: /run/secrets/tls-cert
+      SCIM_TLS_KEY_FILE: /run/secrets/tls-key
+    secrets:
+      - tls-cert
+      - tls-key
+secrets:
+  tls-cert:
+    file: ${SCIM_LOCAL_DIR:-./local}/tls.crt
+  tls-key:
+    file: ${SCIM_LOCAL_DIR:-./local}/tls.key
